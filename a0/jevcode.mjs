@@ -1170,7 +1170,10 @@ async function cmdPlan(argv) {
   for (const r of results) {
     console.log(`  ${r.status === 'failed' ? 'ok  ' : 'ERR '} ${r.status.padEnd(9)} ${r.command}`);
     // Why it failed matters: a check must fail because the feature is missing, not because of a typo.
-    if (r.status === 'failed') for (const l of r.tail.split('\n').slice(-2)) console.log(`         | ${l.slice(0, 200)}`);
+    // Runtimes end with noise (stack frames, a version line); prefer the lines that name the error.
+    const lines = r.tail.split('\n').filter((l) => l.trim());
+    const why = lines.filter((l) => /error|cannot|not found|assert|fail|missing|오류|실패/i.test(l));
+    if (r.status === 'failed') for (const l of (why.length ? why : lines).slice(-2)) console.log(`         | ${l.slice(0, 200)}`);
   }
   for (const e of verdict.errors) console.log(`  오류: ${e}`);
   for (const w of verdict.warnings) console.log(`  경고: ${w}`);
