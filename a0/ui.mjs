@@ -42,12 +42,12 @@ function readPlanRecord(dir, name) {
   }
 }
 
-function listPlanReviews() {
-  if (!fs.existsSync(FILES.plans)) return [];
+export function listPlanReviews(plansDir = FILES.plans) {
+  if (!fs.existsSync(plansDir)) return [];
   const plans = [];
-  for (const entry of fs.readdirSync(FILES.plans, { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(plansDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const dir = path.join(FILES.plans, entry.name);
+    const dir = path.join(plansDir, entry.name);
     const check = readPlanRecord(dir, 'check.json');
     if (!check) continue;
     let cloud = readPlanRecord(dir, 'critique.json');

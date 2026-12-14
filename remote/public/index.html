@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>JevCode 계획 리뷰</title>
+<style>
+  body { font-family: system-ui, "Malgun Gothic", sans-serif; margin: 0 auto; max-width: 960px; padding: 16px; color: #1f2328; background: #fff; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .meta { color: #59636e; font-size: 13px; margin-bottom: 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border-bottom: 1px solid #d1d9e0; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #f6f8fa; }
+  code { font-size: 12px; }
+  .badge { display: inline-block; border-radius: 10px; padding: 1px 8px; font-size: 12px; white-space: nowrap; }
+  .passed { background: #dafbe1; color: #116329; }
+  .revise { background: #fff8c5; color: #7d4e00; }
+  .blocked { background: #ffebe9; color: #a40e26; }
+  .cloud-missing { background: #ddf4ff; color: #0550ae; }
+  .error { background: #a40e26; color: #fff; }
+  .no-record { background: #eaeef2; color: #59636e; }
+  .msg { padding: 12px; background: #f6f8fa; border-radius: 6px; }
+  main { overflow-x: auto; }
+</style>
+</head>
+<body>
+<h1>JevCode 계획 리뷰</h1>
+<main id="app"><p class="msg">불러오는 중…</p></main>
+<script>
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function renderSnapshot(data) {
+  const STATES = {
+    passed: '통과', revise: '수정 필요', blocked: '로컬 차단 · 클라우드 건너뜀',
+    'cloud-missing': '클라우드 기록 없음', error: '오류', 'no-record': '리뷰 기록 없음',
+  };
+  const VERDICTS = { pass: '통과', revise: '수정 필요', unknown: '알 수 없음' };
+  const time = (v) => (v ? new Date(v).toLocaleString('ko-KR') : '-');
+  const side = (r, who) => {
+    if (!r) return '-';
+    const parts = [VERDICTS[r.verdict] || r.verdict];
+    if (r.blocked) parts.push('차단');
+    if (r.error) parts.push('오류');
+    if (who) parts.push(who);
+    if (r.latencyMs != null) parts.push(`${(r.latencyMs / 1000).toFixed(1)}초`);
+    parts.push(`차단 ${r.blocking} · 경고 ${r.warning}`);
+    if (r.areas?.length) parts.push(r.areas.join(', '));
+    return parts.map(esc).join('<br>');
+  };
+  const plans = data?.snapshot?.plans || [];
+  const head = `<p class="meta">마지막 업로드: ${esc(time(data?.uploadedAt))} · 계획 ${plans.length}개</p>`;
+  if (!plans.length) return `${head}<p class="msg">표시할 계획이 없습니다.</p>`;
+  const rows = plans.map((p) => `<tr><td><code>${esc(p.id)}</code></td>`
+    + `<td><span class="badge ${esc(p.state)}">${esc(STATES[p.state] || p.state)}</span></td>`
+    + `<td>${esc(time(p.at))}</td><td>${side(p.local, p.local?.model)}</td>`
+    + `<td>${side(p.cloud, p.cloud?.critic)}</td></tr>`).join('');
+  return `${head}<table><thead><tr><th>계획</th><th>상태</th><th>시각</th><th>로컬</th><th>클라우드</th></tr></thead>`
+    + `<tbody>${rows}</tbody></table>`;
+}
+
+(async () => {
+  const app = document.getElementById('app');
+  try {
+    const res = await fetch('/api/snapshot', { cache: 'no-store' });
+    if (res.status === 404) { app.innerHTML = '<p class="msg">아직 업로드된 스냅샷이 없습니다.</p>'; return; }
+    if (!res.ok) throw new Error(String(res.status));
+    app.innerHTML = renderSnapshot(await res.json());
+  } catch (e) {
+    app.innerHTML = `<p class="msg">스냅샷을 불러오지 못했습니다 (${esc(e.message)}).</p>`;
+  }
+})();
+</script>
+</body>
+</html>
