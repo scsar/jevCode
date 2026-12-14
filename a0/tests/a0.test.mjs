@@ -482,3 +482,69 @@ test('plan critique local preflight: only blocks early on revise, never approves
   assert.equal(cloud.localPreflight.verdict, 'pass');
   assert.equal(JSON.parse(fs.readFileSync(path.join(planDir, 'critique.json'), 'utf8')).localPreflight.model, 'qwen3:8b');
 });
+
+test('plan approval, queue listing and auto-accept rules (v0.7 D1/D4/D5/5.2)', async () => {
+  const { approvePlan, listPlans, evaluateAutoAccept } = await import('../plan.mjs');
+  const plansRoot = tmp('plans');
+  const p1 = path.join(plansRoot, '20261214-100000-aaaa');
+  fs.mkdirSync(p1, { recursive: true });
+  const checkOk = { id: '20261214-100000-aaaa', repo: 'C:/r', ok: true, file: 't.md', at: '2026-12-14T10:00:00Z', reviewPoints: ['[Play] 연출 확인'] };
+  fs.writeFileSync(path.join(p1, 'check.json'), JSON.stringify(checkOk));
+  assert.equal(listPlans(plansRoot, 'C:/r')[0].status, 'checked');
+
+  assert.throws(() => approvePlan({ planDir: p1, checkRecord: checkOk, critiqueRecord: null, taskText: 't' }), /클라우드 계획 비판/);
+  assert.throws(() => approvePlan({ planDir: p1, checkRecord: checkOk, critiqueRecord: { ok: true, verdict: 'pass', critic: 'local' }, taskText: 't' }), /클라우드 계획 비판/);
+  assert.throws(() => approvePlan({ planDir: p1, checkRecord: { ...checkOk, ok: false }, critiqueRecord: { ok: true, verdict: 'pass', critic: 'claude' }, taskText: 't' }), /계획 형식 검사/);
+
+  const critOk = { ok: true, verdict: 'pass', critic: 'claude' };
+  fs.writeFileSync(path.join(p1, 'critique.json'), JSON.stringify(critOk));
+  assert.equal(listPlans(plansRoot, 'C:/r')[0].status, 'critiqued');
+
+  const approval = approvePlan({ planDir: p1, checkRecord: checkOk, critiqueRecord: critOk, taskText: 'task body\n', autoPlay: true });
+  assert.equal(approval.autoPlay, true);
+  assert.deepEqual(approval.playPoints, ['[Play] 연출 확인']);
+  assert.equal(listPlans(plansRoot, 'C:/r')[0].status, 'approved');
+  // A stale approval.json does not stay 'approved' if critique.json later fails.
+  fs.writeFileSync(path.join(p1, 'critique.json'), JSON.stringify({ ok: false, verdict: 'revise', critic: 'claude' }));
+  assert.equal(listPlans(plansRoot, 'C:/r')[0].status, 'checked');
+  fs.writeFileSync(path.join(p1, 'critique.json'), JSON.stringify(critOk));
+
+  const baseRecord = {
+    executionOutcome: 'completed', policyStatus: 'clean', verificationStatus: 'passed',
+    checks: ['node checks/x.mjs'], delta: [{ status: 'M', path: 'src/a.js' }], reviewPoints: ['[터미널] 통과'],
+  };
+  const cloudPass = { reviewer: 'claude', error: null, points: [{ index: 0, status: 'pass', evidence: 'ok' }] };
+  assert.deepEqual(evaluateAutoAccept({ record: baseRecord, approval: { autoPlay: false }, aiReview: cloudPass, branch: 'feat/x' }), { ok: true, reasons: [], playPending: [] });
+
+  // D1: never auto-commit on main, master or detached HEAD.
+  for (const branch of ['main', 'master', 'HEAD', '']) {
+    assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: cloudPass, branch }).ok, false, `must block branch=${branch}`);
+  }
+  // D4: [Play] blocks unless autoPlay is checked, and then returns playPending.
+  const playRec = { ...baseRecord, reviewPoints: ['[Play] 확인'] };
+  assert.equal(evaluateAutoAccept({ record: playRec, approval: { autoPlay: false }, aiReview: cloudPass, branch: 'feat/x' }).ok, false);
+  assert.deepEqual(evaluateAutoAccept({ record: playRec, approval: { autoPlay: true }, aiReview: cloudPass, branch: 'feat/x' }), { ok: true, reasons: [], playPending: ['[Play] 확인'] });
+  // D5 & 5.2: protected change, missing checks, non-cloud AI review, or non-pass point all block.
+  assert.equal(evaluateAutoAccept({ record: { ...baseRecord, protectedChanged: ['checks/x.mjs'] }, approval, aiReview: cloudPass, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: { ...baseRecord, checks: [] }, approval, aiReview: cloudPass, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: { ...cloudPass, reviewer: 'local' }, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: { ...cloudPass, reviewer: undefined }, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: { ...cloudPass, points: [{ index: 0, status: 'unknown', evidence: '?' }] }, branch: 'feat/x' }).ok, false);
+
+  // Auto-commit via shared ui.mjs commitRun on a work branch.
+  const repo = repoWith({ 'a.txt': 'v1\n' });
+  git(repo, 'checkout', '-q', '-b', 'feat/auto');
+  const rd = tmp('auto-commit');
+  const startTree = snapshotTree(repo, rd);
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'v2\n');
+  const endTree = snapshotTree(repo, rd);
+  const a0 = path.join(home, 'a0');
+  fs.mkdirSync(a0, { recursive: true });
+  fs.appendFileSync(path.join(a0, 'reviews.jsonl'), JSON.stringify({ id: 'r-auto', decision: 'accepted', source: 'auto', at: '2026-12-14T10:00:00Z' }) + '\n');
+  const { commitRun, suggestedMessage } = await import('../ui.mjs');
+  const run = { id: 'r-auto', repo, tag: 'feature', task: 'update a\n', startTree, endTree, delta: [{ status: 'M', path: 'a.txt' }], lastMessage: 'Commit: feat: update a' };
+  const cm = commitRun(run, suggestedMessage(run), { source: 'auto' });
+  assert.equal(cm.ok, true);
+  assert.equal(cm.commit.source, 'auto');
+  assert.match(git(repo, 'log', '-1', '--pretty=%B'), /feat: update a[\s\S]*Jevcode-Run: r-auto/);
+});

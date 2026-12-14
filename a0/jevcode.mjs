@@ -9,9 +9,10 @@
 //
 //   jevcode init --verify "npm test" [--verify ...] [--timeout-min 30]
 //   jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n]
-//               [--prompt-file f] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"
+//               [--prompt-file f | --plan <plan-id>] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"
 //   jevcode plan check <task-file>   (v0.7: acceptance checks must fail on the current code)
 //   jevcode plan critique <plan-id> [--agent codex|claude] [--model m] [--local-preflight]  (v0.7 D3)
+//   jevcode plan approve <plan-id> [--auto-play] | list [--all] | run <plan-id>|--all  (v0.7 step 4)
 //   jevcode log [n] | show <id> | stats
 //   jevcode review <id> accept|reject [--cause <cause>] [reason]
 //   jevcode ui                      (local review screen, see ui.mjs)
@@ -29,7 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { CAUSES, FIELDS_SENT, buildState, formatDecision, providers, runShadow } from './decisions.mjs';
 import { ensureGate } from './gate.mjs';
 import { chooseReviewer, handoffText, readReview, reviewRun } from './review.mjs';
-import { chooseCritic, critiquePlan, judgePlan, preflightCritiqueLocal } from './plan.mjs';
+import { approvePlan, chooseCritic, critiquePlan, evaluateAutoAccept, isCloudPassCritique, judgePlan, listPlans, preflightCritiqueLocal, taskDigest } from './plan.mjs';
 import { badProtectedRule, protectedHits, splitTask } from './taskfile.mjs';
 import { restoreToTree, snapshotTree } from './tree.mjs';
 import { runEnv } from './env.mjs';
@@ -45,6 +46,7 @@ const BYPASSES = path.join(ROOT, 'bypasses.jsonl');
 const DECISIONS = path.join(ROOT, 'decisions.jsonl');
 const COMMITS = path.join(ROOT, 'commits.jsonl');
 const REVERTS = path.join(ROOT, 'reverts.jsonl');
+const PRE_MERGE_PLAY = path.join(ROOT, 'pre-merge-play.jsonl');
 const CONFIG = path.join(ROOT, 'repos.json');
 // Last known usage-limit state per agent, so the next run can start on the other agent.
 const QUOTA = path.join(ROOT, 'quota.json');
@@ -677,18 +679,25 @@ function chooseAgent(opts, codex) {
 
 async function cmdRun(argv) {
   const { opts, rest } = parseArgs(argv, {
-    tag: 'value', model: 'value', 'claude-model': 'value', agent: 'value', 'timeout-min': 'value', 'prompt-file': 'value',
+    tag: 'value', model: 'value', 'claude-model': 'value', agent: 'value', 'timeout-min': 'value', 'prompt-file': 'value', plan: 'value',
     'allow-pending': 'bool', 'allow-rejected': 'bool', 'no-fallback': 'bool', 'no-retry': 'bool',
   });
-  // A task file may carry the reviewer's checklist after a '리뷰 포인트' heading; the agent never sees it.
-  const fromFile = opts['prompt-file'] ? splitTask(fs.readFileSync(opts['prompt-file'], 'utf8')) : null;
+  const repo = repoRoot();
+  let approvedPlan = null;
+  let fromFile = null;
+  if (opts.plan) {
+    if (opts['prompt-file'] || rest.length) die('--plan은 --prompt-file이나 직접 입력한 작업 문구와 함께 쓸 수 없습니다.');
+    approvedPlan = loadApprovedPlan(opts.plan, repo);
+    fromFile = approvedPlan.plan;
+  } else if (opts['prompt-file']) {
+    fromFile = splitTask(fs.readFileSync(opts['prompt-file'], 'utf8'));
+  }
   const task = fromFile ? fromFile.task : rest.join(' ');
   const reviewPoints = fromFile ? fromFile.reviewPoints : [];
   const checks = fromFile ? fromFile.checks : [];
   const protectedPaths = fromFile ? fromFile.protected : [];
-  if (!task.trim()) die('usage: jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n] [--prompt-file f] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"');
+  if (!task.trim()) die('usage: jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n] [--prompt-file f | --plan id] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"');
 
-  const repo = repoRoot();
   const cfg = readConfig()[repoKey(repo)] || { verify: [], timeoutMin: 30 };
   const timeoutMs = +(opts['timeout-min'] || cfg.timeoutMin) * 60000;
 
@@ -724,8 +733,10 @@ async function cmdRun(argv) {
     let fallbackFrom = null;
     let retryOf = null;
     let runTask = task;
+    let lastOut = null;
     for (;;) {
-      const out = await executeRun({ agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, opts, task: runTask, reviewPoints, checks, protectedPaths, repo, cfg, timeoutMs, codex, codexVer });
+      const out = await executeRun({ agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, planId: approvedPlan?.id || null, opts, task: runTask, reviewPoints, checks, protectedPaths, repo, cfg, timeoutMs, codex, codexVer });
+      lastOut = out;
       if (out.fallback) {
         ({ agent, why, fallbackFrom } = { agent: 'claude', why: `Codex가 run 도중 한도 도달 (${out.id})`, fallbackFrom: out.id });
       } else if (out.handoff) {
@@ -735,15 +746,63 @@ async function cmdRun(argv) {
         break;
       }
     }
+    let autoCommitted = false;
+    if (approvedPlan && lastOut?.record) {
+      autoCommitted = await finishApprovedRun({ approvedPlan, record: lastOut.record, aiReview: lastOut.aiReview, repo });
+    }
+    return { id: lastOut?.id || null, autoCommitted };
   } finally {
     release();
   }
 }
 
+async function finishApprovedRun({ approvedPlan, record, aiReview, repo }) {
+  const at = new Date().toISOString();
+  const branch = tryGit(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const savePlanRun = (info) => fs.writeFileSync(path.join(approvedPlan.planDir, 'run.json'), JSON.stringify({ runId: record.id, at, ...info }, null, 2));
+  if (record.protectedChanged?.length) {
+    savePlanRun({ autoAccepted: false, committed: false, reasons: ['보호 경로가 변경되었습니다 (D5).'] });
+    return false;
+  }
+  const verdict = evaluateAutoAccept({ record, approval: approvedPlan.approval, aiReview, branch });
+  if (!verdict.ok) {
+    console.log('\n  자동 수락 미충족 → 사람 대기열 (jevcode ui):');
+    for (const r of verdict.reasons) console.log(`    - ${r}`);
+    savePlanRun({ autoAccepted: false, committed: false, reasons: verdict.reasons });
+    return false;
+  }
+  const { commitCheck, commitRun, suggestedMessage } = await import('./ui.mjs');
+  const cc = commitCheck(record);
+  if (!cc.ok) {
+    console.log('\n  자동 커밋 안전 검사 실패 → 사람 대기열 (jevcode ui):');
+    for (const p of cc.problems) console.log(`    - ${p}`);
+    savePlanRun({ autoAccepted: false, committed: false, reasons: cc.problems });
+    return false;
+  }
+  appendJsonl(REVIEWS, {
+    id: record.id, decision: 'accepted', cause: null,
+    reason: `v0.7 자동 수락 (계획 ${approvedPlan.id})`, source: 'auto', at,
+  });
+  const cm = commitRun(record, suggestedMessage(record), { source: 'auto' });
+  if (!cm.ok) {
+    console.log('\n  자동 커밋 실패 → 리뷰 화면에서 확인하세요:');
+    for (const p of cm.check.problems) console.log(`    - ${p}`);
+    savePlanRun({ autoAccepted: true, committed: false, reasons: cm.check.problems });
+    return false;
+  }
+  console.log(`\n  ✓ 자동 수락·커밋 완료 (${branch} @ ${cm.commit.sha.slice(0, 7)})`);
+  if (verdict.playPending.length) {
+    appendJsonl(PRE_MERGE_PLAY, { runId: record.id, planId: approvedPlan.id, repo, branch, sha: cm.commit.sha, playPoints: verdict.playPending, at });
+    console.log(`  ! [Play] ${verdict.playPending.length}개 항목을 병합 전 확인 목록(${PRE_MERGE_PLAY})에 남겼습니다.`);
+  }
+  savePlanRun({ autoAccepted: true, committed: true, sha: cm.commit.sha, playPending: verdict.playPending });
+  return true;
+}
+
 // One agent run: snapshot, execute, record, verify, AI review. Returns { fallback: true } when Codex
 // stopped on its usage limit and the tree was restored so Claude can take the same task, and
 // { handoff } when verification failed and the tree was restored for one retry with that text.
-async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask = null, opts, task, reviewPoints = [], checks = [], protectedPaths = [], repo, cfg, timeoutMs, codex, codexVer }) {
+async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask = null, planId = null, opts, task, reviewPoints = [], checks = [], protectedPaths = [], repo, cfg, timeoutMs, codex, codexVer }) {
   const id = newRunId();
   const runDir = path.join(ROOT, 'runs', id);
   const runTemp = path.join(TEMP_ROOT, id);
@@ -892,6 +951,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
       id, repo, tag: opts.tag || null, task: task.slice(0, 2000),
       // The retry's prompt carries the handoff; the duplicate-command check compares the original.
       ...(baseTask ? { baseTask } : {}),
+      ...(planId ? { planId } : {}),
       ...(reviewPoints.length ? { reviewPoints } : {}),
       ...(checks.length ? { checks } : {}),
       ...(protectedPaths.length ? { protected: protectedPaths } : {}),
@@ -965,12 +1025,13 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
         + ` 이 run은 나중에 jevcode decide ${id} --provider jev로 채울 수 있습니다.`);
     }
 
-    if (autoFallback || autoRetry) return { id, fallback: !!autoFallback, ...(autoRetry ? { handoff: handoffText(verification) } : {}) };
+    if (autoFallback || autoRetry) return { id, fallback: !!autoFallback, ...(autoRetry ? { handoff: handoffText(verification) } : {}), record, aiReview: null };
+    let aiReviewResult = null;
     if (executionOutcome !== 'cancelled' && executionOutcome !== 'unknown' && !protectedHit.length) {
       // The run is already recorded; a reviewer problem must not turn it into a crash.
-      try { await aiReview({ agent, record, runDir, repo, runTemp, codex }); } catch (e) { console.log(` ! ai review 실패: ${String(e.message || e).slice(0, 300)}`); }
+      try { aiReviewResult = await aiReview({ agent, record, runDir, repo, runTemp, codex }); } catch (e) { console.log(` ! ai review 실패: ${String(e.message || e).slice(0, 300)}`); }
     }
-    return { id, fallback: false };
+    return { id, fallback: false, record, aiReview: aiReviewResult };
   } finally {
     fs.rmSync(runTemp, { recursive: true, force: true });
   }
@@ -1142,22 +1203,48 @@ function cmdStats() {
 
 function findPlan(id) {
   const plansRoot = path.join(ROOT, 'plans');
-  const entries = fs.existsSync(plansRoot) ? fs.readdirSync(plansRoot).filter((d) => d.startsWith(id)) : [];
+  const entries = fs.existsSync(plansRoot)
+    ? fs.readdirSync(plansRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name.startsWith(id)).map((e) => e.name)
+    : [];
   if (entries.length !== 1) die(entries.length ? `ambiguous plan id ${id}` : `no plan ${id}`);
   const planDir = path.join(plansRoot, entries[0]);
   const checkFile = path.join(planDir, 'check.json');
   const taskFile = path.join(planDir, 'task.md');
   if (!fs.existsSync(checkFile) || !fs.existsSync(taskFile)) die(`계획 기록이 손상되었습니다: ${planDir}`);
-  return { id: entries[0], planDir, checkRecord: JSON.parse(fs.readFileSync(checkFile, 'utf8')), plan: splitTask(fs.readFileSync(taskFile, 'utf8')) };
+  const taskRaw = fs.readFileSync(taskFile, 'utf8');
+  const readOpt = (name) => {
+    const f = path.join(planDir, name);
+    return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null;
+  };
+  return {
+    id: entries[0], planDir, taskRaw, plan: splitTask(taskRaw),
+    checkRecord: JSON.parse(fs.readFileSync(checkFile, 'utf8')),
+    critiqueRecord: readOpt('critique.json'),
+    approvalRecord: readOpt('approval.json'),
+    runRecord: readOpt('run.json'),
+  };
 }
 
-// jevcode plan check <task-file> (v0.7 step 2) | jevcode plan critique <plan-id> (v0.7 step 3, D3).
+function loadApprovedPlan(id, repo) {
+  const found = findPlan(id);
+  if (!found.approvalRecord) die(`승인되지 않은 계획입니다: ${found.id}. 먼저 jevcode plan approve ${found.id}를 실행하세요.`);
+  if (!found.checkRecord?.ok || !isCloudPassCritique(found.critiqueRecord)) die(`검사 또는 클라우드 비판이 유효하지 않습니다: ${found.id}. 다시 비판·승인하세요.`);
+  if (found.approvalRecord.repo !== repo) die(`이 계획은 다른 저장소용입니다: ${found.approvalRecord.repo}`);
+  if (taskDigest(found.taskRaw) !== found.approvalRecord.taskSha1) die(`승인 이후 계획 파일이 변경되었습니다: ${found.id}`);
+  if (found.runRecord) die(`이미 실행된 계획입니다: ${found.id} (run ${found.runRecord.runId})`);
+  return { id: found.id, planDir: found.planDir, plan: found.plan, approval: found.approvalRecord };
+}
+
+// jevcode plan check|critique|approve|list|run (v0.7 steps 2-4).
 async function cmdPlan(argv) {
   const [sub, ...restArgs] = argv;
   if (sub === 'critique') return cmdPlanCritique(restArgs);
+  if (sub === 'approve') return cmdPlanApprove(restArgs);
+  if (sub === 'list') return cmdPlanList(restArgs);
+  if (sub === 'run') return cmdPlanRun(restArgs);
   const { rest } = parseArgs(restArgs, {});
   const [file] = rest;
-  if (sub !== 'check' || !file) die('usage: jevcode plan check <task-file> | jevcode plan critique <plan-id> [--agent codex|claude] [--model m] [--local-preflight]');
+  if (sub !== 'check' || !file) die('usage: jevcode plan check <file> | critique <id> | approve <id> [--auto-play] | list [--all] | run <id>|--all');
   const plan = splitTask(fs.readFileSync(file, 'utf8'));
   const repo = repoRoot();
   const cfg = readConfig()[repoKey(repo)] || { timeoutMin: 30 };
@@ -1218,6 +1305,8 @@ async function cmdPlanCritique(argv) {
   const { planDir, checkRecord, plan } = findPlan(id);
   if (!checkRecord.ok) die(`계획 형식 검사(jevcode plan check)를 통과한 계획만 비판할 수 있습니다: ${checkRecord.id}`);
   if (!fs.existsSync(checkRecord.repo)) die(`저장소 경로가 없습니다: ${checkRecord.repo}`);
+  // Re-critiquing a plan invalidates any previous approval until it passes again.
+  fs.rmSync(path.join(planDir, 'approval.json'), { force: true });
 
   let localPreflight = null;
   if (opts['local-preflight'] || process.env.JEVCODE_LOCAL_PREFLIGHT === '1') {
@@ -1277,6 +1366,59 @@ async function cmdPlanCritique(argv) {
   if (!result.ok) process.exit(1);
 }
 
+function cmdPlanApprove(argv) {
+  const { opts, rest } = parseArgs(argv, { 'auto-play': 'bool' });
+  const [id] = rest;
+  if (!id || rest.length > 1 || id.startsWith('-')) die('usage: jevcode plan approve <plan-id> [--auto-play]');
+  const { planDir, checkRecord, critiqueRecord, taskRaw } = findPlan(id);
+  let approval;
+  try {
+    approval = approvePlan({ planDir, checkRecord, critiqueRecord, taskText: taskRaw, autoPlay: !!opts['auto-play'] });
+  } catch (e) {
+    die(e.message);
+  }
+  console.log(`  계획 승인 완료: ${approval.planId}${approval.autoPlay ? ' ([Play] 자동 진행 켜짐)' : ''}`);
+  if (approval.playPoints.length) {
+    console.log(`  [Play] 항목 ${approval.playPoints.length}개: ${approval.autoPlay ? '자동 커밋 후 병합 전 확인 목록으로 미룸' : 'run 뒤 사람 대기열로 이동'}`);
+  }
+  console.log(`  기록: ${path.join(planDir, 'approval.json')}`);
+}
+
+function cmdPlanList(argv) {
+  const { opts } = parseArgs(argv, { all: 'bool' });
+  const repo = opts.all ? null : repoRoot();
+  const plans = listPlans(path.join(ROOT, 'plans'), repo);
+  if (!plans.length) { console.log('기록된 계획이 없습니다.'); return; }
+  for (const p of plans) {
+    const runTag = p.runId ? `run:${p.runId}${p.committed ? '(auto)' : p.autoAccepted ? '(auto-uncommitted)' : ''}` : null;
+    const flags = [p.autoPlay ? 'auto-play' : null, runTag].filter(Boolean).join(' ');
+    console.log([p.id, p.status.padEnd(9), path.basename(p.repo).padEnd(16).slice(0, 16), flags, p.file ? path.basename(p.file) : ''].join('  ').trimEnd());
+  }
+}
+
+async function cmdPlanRun(argv) {
+  const allIdx = argv.indexOf('--all');
+  if (allIdx !== -1) {
+    const pass = argv.filter((_, i) => i !== allIdx);
+    const repo = repoRoot();
+    const queue = listPlans(path.join(ROOT, 'plans'), repo).filter((p) => p.status === 'approved');
+    if (!queue.length) { console.log('대기 중인 승인 계획이 없습니다.'); return; }
+    console.log(`승인된 계획 ${queue.length}개를 순서대로 실행합니다...`);
+    for (const [i, p] of queue.entries()) {
+      console.log(`\n=== [${i + 1}/${queue.length}] plan ${p.id} ===`);
+      const out = await cmdRun(['--plan', p.id, ...pass]);
+      if (!out?.autoCommitted) {
+        console.log(`\n계획 ${p.id}가 자동 커밋되지 않아 남은 계획 ${queue.length - i - 1}개 실행을 중단합니다.`);
+        process.exit(1);
+      }
+    }
+    return;
+  }
+  const [id, ...pass] = argv;
+  if (!id || id.startsWith('-')) die('usage: jevcode plan run <plan-id>|--all [run flags...]');
+  await cmdRun(['--plan', id, ...pass]);
+}
+
 // ---------------------------------------------------------------- main
 
 const [command, ...argv] = process.argv.slice(2);
@@ -1287,7 +1429,7 @@ const commands = {
   'check-unity': cmdCheckUnity,
 };
 if (!commands[command]) {
-  console.log('usage: jevcode init|run|plan check|plan critique|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
+  console.log('usage: jevcode init|run|plan check|critique|approve|list|run|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
   process.exit(command ? 1 : 0);
 }
 await commands[command](argv);

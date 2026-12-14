@@ -1,6 +1,5 @@
-// Plan check (design v0.7, step 2) and plan critique (step 3, D3).
-// A plan is a task file; before it is approved its acceptance checks must fail on the current code,
-// and a cloud model different from the executor critiques it before any run starts.
+// Plan check (v0.7 step 2), plan critique (step 3, D3), and approval/auto-accept (step 4, D1/D2/D4/D5).
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { askLocal, checkLauncherState, parseReviewerOutput, reviewerCommand } from './review.mjs';
@@ -219,4 +218,92 @@ export async function critiquePlan({ critic, agent, planDir, plan, checkRecord, 
   result.latencyMs = Date.now() - started;
   fs.writeFileSync(path.join(planDir, 'critique.json'), JSON.stringify(result, null, 2));
   return result;
+}
+
+// ---------------------------------------------------------------- approval, queue & auto-accept (v0.7 step 4)
+
+const PLAY_POINT = /^\s*\[Play\]/i;
+const DEFAULT_BRANCHES = new Set(['main', 'master']);
+const CLOUD_MODELS = ['claude', 'codex'];
+
+export function taskDigest(text) {
+  return crypto.createHash('sha1').update(text).digest('hex');
+}
+
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+export function isCloudPassCritique(critiqueRecord) {
+  return Boolean(critiqueRecord?.ok && critiqueRecord.verdict === 'pass' && CLOUD_MODELS.includes(critiqueRecord.critic));
+}
+
+// D2: only a plan that passed both rule check and cloud critique may be approved.
+export function approvePlan({ planDir, checkRecord, critiqueRecord, taskText, autoPlay = false }) {
+  if (!checkRecord?.ok) throw new Error('계획 형식 검사(jevcode plan check)를 통과하지 못한 계획은 승인할 수 없습니다.');
+  if (!isCloudPassCritique(critiqueRecord)) {
+    throw new Error('클라우드 계획 비판(jevcode plan critique)을 통과하지 못한 계획은 승인할 수 없습니다.');
+  }
+  const playPoints = (checkRecord.reviewPoints || []).filter((p) => PLAY_POINT.test(p));
+  const approval = {
+    planId: checkRecord.id, repo: checkRecord.repo, approvedAt: new Date().toISOString(),
+    autoPlay: Boolean(autoPlay), playPoints, taskSha1: taskDigest(taskText),
+  };
+  fs.writeFileSync(path.join(planDir, 'approval.json'), JSON.stringify(approval, null, 2));
+  return approval;
+}
+
+export function listPlans(plansRoot, repo = null) {
+  if (!fs.existsSync(plansRoot)) return [];
+  const entries = fs.readdirSync(plansRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
+  const out = [];
+  for (const id of entries) {
+    const dir = path.join(plansRoot, id);
+    const check = readJson(path.join(dir, 'check.json'));
+    if (!check || (repo && check.repo !== repo)) continue;
+    const critique = readJson(path.join(dir, 'critique.json'));
+    const approval = readJson(path.join(dir, 'approval.json'));
+    const ran = readJson(path.join(dir, 'run.json'));
+    const critiqueOk = isCloudPassCritique(critique);
+    const validApproval = Boolean(approval && check.ok && critiqueOk);
+    const status = ran ? 'ran' : validApproval ? 'approved' : critiqueOk ? 'critiqued' : check.ok ? 'checked' : 'failed';
+    out.push({
+      id, repo: check.repo, status, checkOk: Boolean(check.ok), critiqueOk,
+      approved: validApproval, autoPlay: Boolean(approval?.autoPlay),
+      runId: ran?.runId || null, autoAccepted: Boolean(ran?.autoAccepted), committed: Boolean(ran?.committed), file: check.file || null, at: check.at || null,
+    });
+  }
+  return out;
+}
+
+// Fail-closed auto-accept predicate (design v0.7 D1, D4, D5, section 3.5 & 5.2).
+// Any unmet condition sends the run to the human review queue without committing.
+export function evaluateAutoAccept({ record, approval, aiReview, branch }) {
+  const reasons = [];
+  if (!approval) reasons.push('승인된 계획이 아닙니다.');
+  if (record?.executionOutcome !== 'completed') reasons.push(`실행이 정상 완료되지 않았습니다 (${record?.executionOutcome || 'unknown'}).`);
+  if (record?.policyStatus !== 'clean') reasons.push(`Git 정책 상태가 clean이 아닙니다 (${record?.policyStatus || 'unknown'}).`);
+  if (record?.verificationStatus !== 'passed') reasons.push(`검증이 통과하지 않았습니다 (${record?.verificationStatus || 'unknown'}).`);
+  if (!(record?.checks || []).length) reasons.push('합격 검사가 없어 자동 수락 대상이 아닙니다.');
+  if ((record?.protectedChanged || []).length) reasons.push('보호 경로가 변경되었습니다 (D5).');
+  if (!(record?.delta || []).length) reasons.push('변경된 파일이 없습니다.');
+  const b = (branch || '').trim();
+  if (!b || b === 'HEAD' || DEFAULT_BRANCHES.has(b.toLowerCase())) {
+    reasons.push(`작업 브랜치가 아니어서 자동 커밋하지 않습니다 (D1: ${b || 'detached'}).`);
+  }
+  const playPoints = (record?.reviewPoints || []).filter((p) => PLAY_POINT.test(p));
+  if (playPoints.length && !approval?.autoPlay) {
+    reasons.push(`[Play] 항목 ${playPoints.length}개가 있어 사람 확인이 필요합니다 (D4).`);
+  }
+  if (!aiReview) {
+    reasons.push('AI 리뷰 결과가 없습니다.');
+  } else if (aiReview.error) {
+    reasons.push(`AI 리뷰 오류: ${aiReview.error}`);
+  } else if (!CLOUD_MODELS.includes(aiReview.reviewer)) {
+    reasons.push(`클라우드 AI 리뷰가 아니어서 자동 수락하지 않습니다 (v0.7 5.2: ${aiReview.reviewer || 'unknown'}).`);
+  } else if (!Array.isArray(aiReview.points) || !aiReview.points.length || !aiReview.points.every((p) => p.status === 'pass')) {
+    reasons.push('AI 리뷰에서 통과하지 못한 항목이 있습니다.');
+  }
+  const ok = reasons.length === 0;
+  return { ok, reasons, playPending: ok ? playPoints : [] };
 }

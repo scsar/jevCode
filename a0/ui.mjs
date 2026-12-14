@@ -118,7 +118,7 @@ function unityMetas(repo, addedFiles) {
   return [...metas];
 }
 
-function suggestedMessage(run) {
+export function suggestedMessage(run) {
   const m = (run.lastMessage || '').match(/^[\s>*`-]*Commit:\s*`?([^`\r\n]+?)`?\s*$/im);
   if (m) return m[1].trim();
   const type = run.tag === 'fix' ? 'fix' : run.tag === 'refactor' ? 'refactor' : 'feat';
@@ -275,7 +275,7 @@ function revertRun(run) {
   return { ok: true, revert: record };
 }
 
-function commitRun(run, message) {
+export function commitRun(run, message, { source = 'ui' } = {}) {
   const check = commitCheck(run);
   if (!check.ok) return { ok: false, check };
   const review = latestReviews().get(run.id);
@@ -287,7 +287,7 @@ function commitRun(run, message) {
   } catch (e) {
     return { ok: false, check: { ...check, problems: [`git commit 실패: ${String(e.stderr || e.message).trim().slice(0, 500)}`] } };
   }
-  const record = { runId: run.id, sha: git(run.repo, ['rev-parse', 'HEAD']), message: message.trim(), files: paths, at: new Date().toISOString() };
+  const record = { runId: run.id, sha: git(run.repo, ['rev-parse', 'HEAD']), message: message.trim(), files: paths, ...(source !== 'ui' ? { source } : {}), at: new Date().toISOString() };
   append(FILES.commits, record);
   return { ok: true, commit: record };
 }

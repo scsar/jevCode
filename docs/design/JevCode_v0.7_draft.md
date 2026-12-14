@@ -74,10 +74,10 @@ D1–D5는 v0.6 결정 1("최종 수락·커밋은 사람")을 바꾼다.
 
 ## 6. 남은 일 (채택 시)
 
-1. 계획 승인 기록(승인 시각, `[Play]` 자동 진행 여부)과 대기열.
+1. ~~계획 승인 기록(승인 시각, `[Play]` 자동 진행 여부)과 대기열.~~ **구현 (2026-12-14):** `jevcode plan approve <id> [--auto-play]`, `jevcode plan list [--all]`, `jevcode plan run <id>|--all`(`plans/<id>/approval.json`, `run.json`).
 2. ~~계획 파일 형식: 리뷰 포인트 + 합격 검사 + 보호 경로~~ **구현 (2026-12-14):** `## 합격 검사`, `## 보호 경로` 섹션(`a0/taskfile.mjs`). 사용법은 `a0/README.md` "합격 검사와 보호 경로".
 3. ~~보호 경로 검사~~ **구현 (같은 날):** 보호 경로는 run 전에 git 추적이 필수, run 뒤 변경(이름 바꾸기 포함)이 있으면 검증 없이 자동 되돌리기 + 자동 거절(`protected_changed`). 실제 run으로는 아직 확인하지 않았다(사용량).
 4. ~~계획 형식 검사~~ **구현 (2026-12-14):** `jevcode plan check <작업 파일>`. 합격 검사가 지금 코드에서 실패해야 통과, 검사 파일이 보호 경로 밖이면 경고, 결과는 `%LOCALAPPDATA%\JevCode\a0\plans\<id>\check.json`. 합격 검사가 엉뚱한 이유(오타, 커밋 안 한 파일)로 실패하는 것은 규칙으로 다 막지 못한다: git에 없는 파일 경로는 경고하고, 실패 출력 끝 2줄을 보여 사람이 승인 때 이유를 확인한다. 임시 저장소에서 확인함(사용량 0).
    - ~~계획 비판(AI, D3)~~ **구현 (2026-12-14):** `jevcode plan critique <계획 ID> [--agent codex|claude] [--model m] [--local-preflight]`. `plan check`를 통과한 계획만 실행기와 반대 클라우드 모델(읽기 전용 격리)로 비판하고 fail-closed 결과를 `plans/<id>/critique.json`에 기록. `--local-preflight` / `JEVCODE_LOCAL_PREFLIGHT=1`(opt-in, `JEVCODE_LOCAL_MODEL` 필요)로 로컬 사전 거르기 가능(로컬 `revise`는 조기 차단, 로컬 `pass`는 클라우드 최종 비판으로 진행). 단위 테스트 + Codex 라이브 1회 확인(수정 후 재호출·Claude·Ollama 라이브는 미실행).
-5. 자동 수락과 작업 브랜치 커밋.
+5. ~~자동 수락과 작업 브랜치 커밋.~~ **구현 (2026-12-14):** `evaluateAutoAccept`(D1/D4/D5/5.2 fail-closed) + `ui.mjs` `commitRun` 재사용 자동 커밋(`source: 'auto'`), 유예된 `[Play]`는 `pre-merge-play.jsonl` 기록. 단위 테스트 + 임시 저장소 자동 커밋 확인(실제 에이전트 run은 미실행).
 6. 로컬 리뷰 만장일치 모드와 클라우드 나란히 기록.

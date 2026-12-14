@@ -165,6 +165,20 @@ run 전에 작업 파일을 규칙으로 검사합니다. 모델을 부르지 �
 - **로컬 사전 거르기(선택):** `--local-preflight` 또는 `JEVCODE_LOCAL_PREFLIGHT=1`(전제: `JEVCODE_LOCAL_MODEL`)을 켜면 클라우드 호출 전에 로컬(Ollama)이 먼저 훑습니다. 로컬이 `revise`를 내면 클라우드 토큰을 쓰지 않고 즉시 중단(`critique-local.json`)하고, `pass`나 오류면 단독 통과시키지 않고 반대 클라우드 모델로 최종 비판합니다(비교용으로 `critique.json`의 `localPreflight`에 함께 기록).
 - 결과는 같은 `plans/<id>/critique.json`에 남습니다. 클라우드 토큰을 사용합니다.
 
+#### 계획 승인·대기열·자동 수락 (`jevcode plan approve|list|run`, v0.7)
+
+`plan check`와 클라우드 `plan critique`를 모두 통과한 계획만 승인해 대기열에 올리고, 조건을 모두 만족한 run은 작업 브랜치에 자동 커밋합니다.
+
+```powershell
+jevcode plan approve <계획 ID> [--auto-play]   # 승인 기록(approval.json). --auto-play 시 [Play]는 병합 전 확인으로 미룸
+jevcode plan list [--all]                      # 계획 상태(checked/critiqued/approved/ran) 조회
+jevcode plan run <계획 ID>                     # 승인된 계획 1건 실행 (jevcode run --plan <계획 ID>와 동일)
+jevcode plan run --all                         # 현재 저장소의 승인된 계획을 순서대로 실행(사람 대기열 발생 시 중단)
+```
+
+- **자동 수락 조건(모두 만족, 하나라도 어긋나면 `jevcode ui` 사람 대기열):** 승인된 계획, `completed`, `policy: clean`, `verification: passed`, 합격 검사 1개 이상, 보호 경로 미변경(D5), 변경 파일 있음, **`main`/`master`/detached HEAD가 아닌 작업 브랜치**(D1), `[Play]` 없음(또는 `--auto-play` 승인, D4), 클라우드 AI 리뷰 전원 `pass`(로컬 리뷰 단독 `pass`는 제외, v0.7 5.2).
+- `--auto-play`로 자동 커밋된 `[Play]` 항목은 `%LOCALAPPDATA%\JevCode\a0\pre-merge-play.jsonl`에 쌓여 병합 전 확인 목록으로 남습니다.
+
 ```markdown
 src/Core/Damage.cs에 방어력 감쇠를 넣는다. ...
 
