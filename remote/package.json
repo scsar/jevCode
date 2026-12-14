@@ -2,6 +2,9 @@
   "name": "jevcode-remote",
   "private": true,
   "type": "module",
+  "scripts": {
+    "upload": "node --env-file=.env.local upload.mjs"
+  },
   "engines": {
     "node": ">=20"
   },
