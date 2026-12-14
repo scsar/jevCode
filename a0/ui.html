@@ -31,21 +31,29 @@
   button.sel-ok { background: var(--ok); border-color: var(--ok); color: #fff; }
   button.sel-bad { background: var(--bad); border-color: var(--bad); color: #fff; }
   button.sel { background: var(--text); border-color: var(--text); color: var(--panel); }
-  main { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; min-height: calc(100vh - 53px); }
-  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
-  #list { border-right: 1px solid var(--line); overflow-y: auto; max-height: calc(100vh - 53px); }
+  [hidden] { display: none !important; }
+  main { display: grid; grid-template-columns: minmax(280px, 380px) minmax(0, 1fr); min-height: calc(100vh - 53px); }
+  .split-list { border-right: 1px solid var(--line); overflow-y: auto; max-height: calc(100vh - 53px); }
   .filters { display: flex; gap: 6px; padding: 10px; border-bottom: 1px solid var(--line); }
   .item { padding: 10px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
   .item:hover { background: var(--soft); }
   .item.active { background: var(--soft); box-shadow: inset 3px 0 0 var(--accent); }
-  .item .task { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .task { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item .meta { color: var(--muted); font-size: 12px; display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
   .badge { font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--line); white-space: nowrap; }
   .b-ok { color: var(--ok); border-color: var(--ok); }
   .b-bad { color: var(--bad); border-color: var(--bad); }
   .b-warn { color: var(--warn); border-color: var(--warn); }
   .b-muted { color: var(--muted); }
-  #detail { padding: 16px 20px 60px; overflow-y: auto; max-height: calc(100vh - 53px); }
+  .split-detail { padding: 16px 20px 60px; overflow-y: auto; max-height: calc(100vh - 53px); overflow-wrap: anywhere; }
+  @media (max-width: 800px) {
+    main { grid-template-columns: 1fr; }
+    #planItems { max-height: 35vh; }
+    #planDetail { max-height: none; }
+  }
+  .plan-item { display: block; width: 100%; text-align: left; border-width: 0 0 1px; border-radius: 0; }
+  .plan-summary { white-space: pre-wrap; }
+  .plan-issues { padding-left: 22px; margin-bottom: 0; }
   .empty { color: var(--muted); padding: 40px; text-align: center; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
   section h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
@@ -84,21 +92,29 @@
 <body>
 <header>
   <h1>JevCode 리뷰</h1>
-  <span class="pill">대기 <b id="pendingCount">-</b></span>
-  <span class="pill">실행 <b id="runCount">-</b></span>
+  <nav aria-label="리뷰 화면">
+    <button id="runsTab" class="sel" aria-pressed="true" aria-controls="runsView">실행 리뷰</button>
+    <button id="plansTab" aria-pressed="false" aria-controls="plansView">계획 검토</button>
+  </nav>
+  <span class="pill" data-run-only>대기 <b id="pendingCount">-</b></span>
+  <span class="pill" data-run-only>실행 <b id="runCount">-</b></span>
   <span class="spacer"></span>
-  <button id="bypassBtn" title="jevcode를 거치지 않고 실행기를 직접 쓴 경우 기록">직접 사용 기록</button>
+  <button id="bypassBtn" data-run-only title="jevcode를 거치지 않고 실행기를 직접 쓴 경우 기록">직접 사용 기록</button>
   <button id="reloadBtn">새로고침</button>
 </header>
-<main>
-  <div id="list">
+<main id="runsView">
+  <div id="list" class="split-list">
     <div class="filters">
       <button data-filter="pending" class="sel">리뷰 대기</button>
       <button data-filter="all">전체</button>
     </div>
     <div id="items"></div>
   </div>
-  <div id="detail"><div class="empty">왼쪽에서 실행을 선택하세요.</div></div>
+  <div id="detail" class="split-detail"><div class="empty">왼쪽에서 실행을 선택하세요.</div></div>
+</main>
+<main id="plansView" hidden>
+  <div id="planItems" class="split-list" aria-label="계획 목록"></div>
+  <div id="planDetail" class="split-detail" aria-live="polite"></div>
 </main>
 
 <dialog id="bypassDialog">
@@ -148,6 +164,78 @@ let meta = { causes: [], causeText: {} };
 let runs = [];
 let filter = 'pending';
 let current = null;
+let view = 'runs';
+let selectedPlan = null;
+let planLoad = 0;
+
+function planBadge(record, side) {
+  if (!record) return '';
+  if (record.error || record.verdict === 'unknown') return badge([`${side} 검토 오류`, 'b-warn']);
+  if (record.blocked) return badge([`${side} 차단`, 'b-bad']);
+  if (record.verdict === 'pass') return badge([`${side} 통과`, 'b-ok']);
+  return badge([`${side} 수정 필요`, 'b-warn']);
+}
+
+function planReviewSection(title, side, record) {
+  const areas = { checks: '합격 검사', scope: '범위', points: '리뷰 포인트', protected: '보호 경로' };
+  const issues = Array.isArray(record?.issues) ? record.issues.filter((issue) => issue?.detail) : [];
+  return `<section><h2>${title}</h2>${record ? `
+    <div class="row">${planBadge(record, side)} <b>${esc(record.model || record.critic || '-')}</b>
+      <span class="hint">${esc(secs(record.latencyMs))}</span></div>
+    ${record.error ? `<div class="warn-box">${esc(record.error)}</div>` : ''}
+    ${record.summary ? `<p class="plan-summary">${esc(record.summary)}</p>` : ''}
+    ${issues.length ? `<ul class="plan-issues">${issues.map((issue) => `<li>${badge(issue.severity === 'blocking' ? ['차단 사유', 'b-bad'] : ['경고', 'b-warn'])}
+      <b>${esc(areas[issue.area] || issue.area)}</b> ${esc(issue.detail)}</li>`).join('')}</ul>` : ''}
+    ` : `<p class="hint">${side === '로컬' ? '로컬 검토 기록이 없습니다.' : '클라우드 검토 기록이 없습니다.'}</p>`}</section>`;
+}
+
+function planCloudSection(plan) {
+  if (plan.local?.blocked && !plan.cloud) return '<section><h2>클라우드 최종 검토</h2><p class="hint">로컬 차단으로 클라우드 검토를 건너뛰었습니다.</p></section>';
+  return planReviewSection('클라우드 최종 검토', '클라우드', plan.cloud);
+}
+
+async function loadPlanReviews() {
+  const load = ++planLoad;
+  const list = document.getElementById('planItems');
+  const detail = document.getElementById('planDetail');
+  detail.setAttribute('aria-busy', 'true');
+  try {
+    const plans = await api('/api/plan-reviews');
+    if (load !== planLoad) return;
+    if (!plans.length) {
+      selectedPlan = null;
+      list.innerHTML = '<div class="empty">계획 기록이 없습니다.</div>';
+      detail.innerHTML = '';
+      return;
+    }
+    const show = (plan) => {
+      selectedPlan = plan.id;
+      list.querySelectorAll('button').forEach((button) => {
+        const active = button.dataset.planId === plan.id;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+      });
+      detail.innerHTML = `<section><h2>계획</h2><b>${esc(plan.title)}</b>
+        <div class="hint">${esc(plan.repo)} · ${esc(when(plan.at))} · ${esc(plan.id)}</div>
+        ${plan.checkError ? `<div class="warn-box">${esc(plan.checkError)}</div>` : ''}</section>
+        ${planReviewSection('로컬 사전 검토', '로컬', plan.local)}
+        ${planCloudSection(plan)}`;
+    };
+    list.innerHTML = plans.map((plan) => `<button type="button" class="item plan-item" data-plan-id="${esc(plan.id)}">
+      <span class="task">${esc(plan.title)}</span>
+      <span class="meta">${planBadge(plan.local, '로컬')}${planBadge(plan.cloud, '클라우드')}
+        ${plan.checkError ? badge(['기록 오류', 'b-warn']) : (!plan.local && !plan.cloud ? badge(['검토 기록 없음', 'b-muted']) : '')}
+        <span>${esc(plan.repo)}</span><span>${esc(when(plan.at))}</span></span></button>`).join('');
+    list.querySelectorAll('button').forEach((button, index) => button.onclick = () => show(plans[index]));
+    show(plans.find((plan) => plan.id === selectedPlan) || plans[0]);
+  } catch (e) {
+    if (load !== planLoad) return;
+    list.innerHTML = '';
+    detail.innerHTML = `<div class="empty">계획 기록을 불러오지 못했습니다. ${esc(e.message)}</div>`;
+  } finally {
+    if (load === planLoad) detail.removeAttribute('aria-busy');
+  }
+}
 
 async function loadList(selectId) {
   runs = await api('/api/runs');
@@ -170,7 +258,7 @@ async function loadList(selectId) {
         ${pr != null ? `<span title="shadow 판단 리뷰 우선순위">◆${PRIORITY[Math.round(pr)] || pr}</span>` : ''}
       </div></div>`;
   }).join('') : `<div class="empty">${filter === 'pending' ? '리뷰할 실행이 없습니다.' : '실행 기록이 없습니다.'}</div>`;
-  document.querySelectorAll('.item').forEach((el) => el.onclick = () => openRun(el.dataset.id));
+  document.querySelectorAll('#items .item').forEach((el) => el.onclick = () => openRun(el.dataset.id));
   if (selectId) openRun(selectId);
 }
 
@@ -370,7 +458,7 @@ function renderAiSummary(rv, taskPoint) {
 
 async function openRun(id) {
   current = id;
-  document.querySelectorAll('.item').forEach((el) => el.classList.toggle('active', el.dataset.id === id));
+  document.querySelectorAll('#items .item').forEach((el) => el.classList.toggle('active', el.dataset.id === id));
   const { run, prompt, twins, review, aiReview, decisions, verificationTails, patch, hasRawEvents, dir } = await api(`/api/runs/${encodeURIComponent(id)}`);
   const aiByIndex = new Map((aiReview?.points || []).map((p) => [p.index, p]));
   const u = run.usage;
@@ -555,7 +643,22 @@ document.querySelectorAll('[data-filter]').forEach((b) => b.onclick = () => {
   document.querySelectorAll('[data-filter]').forEach((x) => x.className = x === b ? 'sel' : '');
   loadList();
 });
-document.getElementById('reloadBtn').onclick = () => loadList(current);
+function setView(next) {
+  view = next;
+  const showingPlans = view === 'plans';
+  document.getElementById('runsView').hidden = showingPlans;
+  document.getElementById('plansView').hidden = !showingPlans;
+  document.querySelectorAll('[data-run-only]').forEach((el) => { el.hidden = showingPlans; });
+  for (const id of ['runs', 'plans']) {
+    const button = document.getElementById(`${id}Tab`);
+    button.classList.toggle('sel', view === id);
+    button.setAttribute('aria-pressed', String(view === id));
+  }
+  if (showingPlans) loadPlanReviews();
+}
+document.getElementById('runsTab').onclick = () => setView('runs');
+document.getElementById('plansTab').onclick = () => setView('plans');
+document.getElementById('reloadBtn').onclick = () => view === 'plans' ? loadPlanReviews() : loadList(current);
 document.getElementById('bypassBtn').onclick = () => { document.getElementById('bypassNote').value = ''; document.getElementById('bypassDialog').showModal(); };
 document.getElementById('bypassSave').onclick = async () => {
   await api('/api/bypass', { method: 'POST', body: JSON.stringify({ note: document.getElementById('bypassNote').value }) });

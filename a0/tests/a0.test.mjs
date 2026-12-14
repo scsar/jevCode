@@ -131,7 +131,7 @@ test('protected paths match files and folders, ignoring case and separators', as
   assert.deepEqual(protectedHits(names, ['checks/extra.mjs']), ['checks/extra.mjs']);
 });
 
-test('review screen API shows the AI review and shadow answers before any review', async () => {
+test('review screen API shows the AI review and shadow answers before any review', async (t) => {
   const a0 = path.join(home, 'a0');
   fs.mkdirSync(path.join(a0, 'runs', 'r1'), { recursive: true });
   fs.writeFileSync(path.join(a0, 'runs.jsonl'), JSON.stringify({ id: 'r1', repo: 'C:/x/repo', tag: null, task: 't\n',
@@ -162,9 +162,61 @@ test('review screen API shows the AI review and shadow answers before any review
     assert.equal(saved.decision, 'rejected');
     assert.equal(saved.cause, null);
     assert.equal('explainable' in saved || 'viewedMs' in saved, false);
+    await t.test('plan reviews show local blocks, cloud results, and unreadable records', async () => {
+      assert.deepEqual(await get('/api/plan-reviews'), []);
+      const put = (id, name, record) => {
+        const dir = path.join(a0, 'plans', id);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, name), typeof record === 'string' ? record : JSON.stringify(record), 'utf8');
+      };
+      const first = '2026-12-14T01:00:00Z';
+      const second = '2026-12-14T02:00:00Z';
+      for (const id of ['blocked', 'passed', 'broken', 'recheck', 'fallback']) {
+        put(id, 'check.json', { file: `C:/tasks/${id}.md`, repo: 'C:/repos/sample', at: first });
+      }
+      const local = { model: 'qwen3.8:27b-q4_K_M', verdict: 'pass', summary: 'Ready', latencyMs: 1000 };
+      put('blocked', 'critique-local.json', { ...local, verdict: 'revise', blocked: true, at: second });
+      put('blocked', 'critique.json', { critic: 'claude', verdict: 'pass', at: first });
+      put('passed', 'critique.json', { critic: 'claude', verdict: 'pass', at: second, localPreflight: local });
+      put('broken', 'critique-local.json', '{');
+      // A later cloud critique without preflight must not be hidden by an older local block.
+      put('recheck', 'critique-local.json', { ...local, verdict: 'revise', blocked: true, at: first });
+      put('recheck', 'critique.json', { critic: 'claude', verdict: 'pass', at: second });
+      put('fallback', 'critique-local.json', '{');
+      put('fallback', 'critique.json', { critic: 'claude', verdict: 'pass', at: second, localPreflight: local });
+
+      const plans = await get('/api/plan-reviews');
+      assert.deepEqual(plans.map((plan) => plan.id), ['recheck', 'passed', 'fallback', 'blocked', 'broken']);
+      const byId = Object.fromEntries(plans.map((plan) => [plan.id, plan]));
+      assert.equal(byId.recheck.cloud.verdict, 'pass');
+      assert.equal(byId.recheck.local.blocked, true);
+      assert.equal(byId.fallback.local.model, local.model);
+      assert.equal(byId.fallback.local.error, undefined);
+      assert.equal(byId.passed.title, 'passed.md');
+      assert.equal(byId.passed.local.model, local.model);
+      assert.equal(byId.passed.cloud.verdict, 'pass');
+      assert.equal(byId.blocked.local.blocked, true);
+      assert.equal(byId.blocked.cloud, null);
+      assert.match(byId.broken.local.error, /invalid JSON/);
+      assert.equal((await fetch(`${link.origin}/api/plan-reviews`)).status, 403);
+    });
   } finally {
     server?.close?.();
   }
+});
+
+test('plan detail shows a newer cloud critique even after an older local block', () => {
+  const html = fs.readFileSync(new URL('../ui.html', import.meta.url), 'utf8');
+  const pick = (re) => { const m = re.exec(html); assert.ok(m, `missing ${re}`); return m[0]; };
+  const src = [pick(/const esc = [^\n]*\n/), pick(/const secs = [^\n]*\n/), pick(/const badge = [^\n]*\n/),
+    pick(/function planBadge\([\s\S]*?\n\}\n/), pick(/function planReviewSection\([\s\S]*?\n\}\n/),
+    pick(/function planCloudSection\([\s\S]*?\n\}\n/)].join('');
+  const planCloudSection = new Function(`${src}; return planCloudSection;`)();
+  const blocked = { verdict: 'revise', blocked: true };
+  assert.match(planCloudSection({ local: blocked, cloud: null }), /건너뛰었습니다/);
+  const out = planCloudSection({ local: blocked, cloud: { critic: 'claude', verdict: 'pass' } });
+  assert.doesNotMatch(out, /건너뛰었습니다/);
+  assert.match(out, /클라우드 통과/);
 });
 
 test('review points render a where-to-check badge and copyable commands, escaped', () => {
@@ -481,6 +533,31 @@ test('plan critique local preflight: only blocks early on revise, never approves
   assert.equal(cloud.ok, true);
   assert.equal(cloud.localPreflight.verdict, 'pass');
   assert.equal(JSON.parse(fs.readFileSync(path.join(planDir, 'critique.json'), 'utf8')).localPreflight.model, 'qwen3:8b');
+});
+
+test('only the local plan preflight disables Ollama thinking', async (t) => {
+  const { preflightCritiqueLocal } = await import('../plan.mjs');
+  const previousModel = process.env.JEVCODE_LOCAL_MODEL;
+  process.env.JEVCODE_LOCAL_MODEL = 'test-ollama';
+  t.after(() => {
+    if (previousModel === undefined) delete process.env.JEVCODE_LOCAL_MODEL;
+    else process.env.JEVCODE_LOCAL_MODEL = previousModel;
+  });
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    json: async () => ({ message: { content: JSON.stringify({ verdict: 'pass', summary: 'Ready', issues: [] }) } }),
+  }));
+
+  const result = await preflightCritiqueLocal({
+    planDir: tmp('local-crit-request'),
+    plan: { task: 'Update a function.' },
+    checkRecord: { id: 'request-test' },
+  });
+  assert.equal(result.verdict, 'pass');
+  assert.equal(JSON.parse(fetchMock.mock.calls[0].arguments[1].body).think, false);
+
+  await review.askLocal('Review a completed patch.', { model: 'test-ollama' });
+  assert.equal(Object.hasOwn(JSON.parse(fetchMock.mock.calls[1].arguments[1].body), 'think'), false);
 });
 
 test('plan approval, queue listing and auto-accept rules (v0.7 D1/D4/D5/5.2)', async () => {

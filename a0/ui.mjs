@@ -17,6 +17,7 @@ import { rejectedTwins, taskText } from './twins.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(process.env.JEVCODE_HOME || path.join(process.env.LOCALAPPDATA, 'JevCode'), 'a0');
 const FILES = {
+  plans: path.join(ROOT, 'plans'),
   runs: path.join(ROOT, 'runs.jsonl'),
   reviews: path.join(ROOT, 'reviews.jsonl'),
   bypasses: path.join(ROOT, 'bypasses.jsonl'),
@@ -28,6 +29,37 @@ const FILES = {
 function readJsonl(file) {
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+
+function readPlanRecord(dir, name) {
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+    if (record && typeof record === 'object' && !Array.isArray(record)) return record;
+    return { verdict: 'unknown', unreadable: true, error: `${name}: invalid record` };
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    return { verdict: 'unknown', unreadable: true, error: `${name}: ${e instanceof SyntaxError ? 'invalid JSON' : 'read failed'}` };
+  }
+}
+
+function listPlanReviews() {
+  if (!fs.existsSync(FILES.plans)) return [];
+  const plans = [];
+  for (const entry of fs.readdirSync(FILES.plans, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(FILES.plans, entry.name);
+    const check = readPlanRecord(dir, 'check.json');
+    if (!check) continue;
+    let cloud = readPlanRecord(dir, 'critique.json');
+    const localFile = readPlanRecord(dir, 'critique-local.json');
+    const local = (localFile?.unreadable ? null : localFile) || cloud?.localPreflight || localFile || null;
+    // A new local result supersedes the cloud record from an earlier critique of the same plan.
+    if (local?.at && cloud?.at && local.at > cloud.at) cloud = null;
+    plans.push({ id: entry.name, title: typeof check.file === 'string' ? path.basename(check.file) || entry.name : entry.name,
+      repo: typeof check.repo === 'string' ? path.basename(check.repo) : '', at: cloud?.at || local?.at || check.at || null,
+      checkError: check.error || null, local, cloud });
+  }
+  return plans.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || b.id.localeCompare(a.id));
 }
 
 function append(file, obj) {
@@ -376,6 +408,7 @@ export async function start() {
       const parts = url.pathname.split('/').filter(Boolean);
       if (req.method === 'GET' && url.pathname === '/api/meta') return send(res, 200, { causes: CAUSES, causeText: QUESTIONS.failure_cause.criteria });
       if (req.method === 'GET' && url.pathname === '/api/runs') return send(res, 200, listRuns());
+      if (req.method === 'GET' && url.pathname === '/api/plan-reviews') return send(res, 200, listPlanReviews());
       const findRun = (id) => readJsonl(FILES.runs).find((r) => r.id === id);
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'runs' && parts[3] === 'commit-check') {
         const run = findRun(parts[2]);

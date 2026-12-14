@@ -114,11 +114,11 @@ export function parseReviewerOutput(reviewer, { stdout, lastMessage }) {
   return { raw: JSON.parse(lastMessage), usage: null };
 }
 
-export async function askLocal(prompt, { schema = SCHEMA, model = process.env.JEVCODE_LOCAL_MODEL, url = process.env.JEVCODE_LOCAL_URL || 'http://127.0.0.1:11434' } = {}) {
+export async function askLocal(prompt, { schema = SCHEMA, model = process.env.JEVCODE_LOCAL_MODEL, url = process.env.JEVCODE_LOCAL_URL || 'http://127.0.0.1:11434', think } = {}) {
   if (!model) throw new Error('JEVCODE_LOCAL_MODEL이 없습니다');
   const res = await fetch(`${url}/api/chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, stream: false, format: schema, options: { temperature: 0 }, messages: [{ role: 'user', content: prompt }] }),
+    body: JSON.stringify({ model, stream: false, format: schema, think, options: { temperature: 0 }, messages: [{ role: 'user', content: prompt }] }),
     signal: AbortSignal.timeout(10 * 60_000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
