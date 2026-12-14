@@ -61,6 +61,7 @@ jevcode ui
 - **거절된 run과 글자까지 같은 명령은 시작 전에 멈춥니다.** 예전 명령을 잘못 다시 붙여 넣는 실수를 막습니다(공백 차이는 무시). 거절 원인이 한도·시간 초과·샌드박스·환경(`quota_or_rate_limit`, `timeout_or_cancel`, `sandbox_denial`, `environment_or_tooling`)이면 같은 명령을 다시 돌리는 게 정상이라 멈추지 않습니다. 일부러 같은 명령을 다시 돌리려면 `jevcode run --allow-rejected`. 에이전트에게는 아무것도 전달하지 않습니다.
 - **리뷰 화면에도 같은 표시가 뜹니다.** `--allow-rejected`로 돌렸거나 기능 추가 전의 run이라도, 앞서 같은 명령으로 거절된 run이 있으면 리뷰 요점 맨 위에 ⚠로 보여 줍니다. "작업" 칸은 잘린 기록 대신 `prompt.txt` 전문을 보여 줍니다. 마지막 메시지의 "의존한 기존 코드" 섹션(이번에 바꾸지 않았지만 결과를 좌우하는 코드)도 리뷰 요점에 뽑아 보여 줍니다. diff만으로는 원인을 알 수 없던 run을 기록만으로 설명할 수 있게 하려는 것입니다(설계 10.2 "실패 원인 재구성").
 - **직접 사용 기록:** 버튼 하나로 `bypass`
+- **계획 검토 탭:** `plans/<id>/`의 `check.json`, `critique-local.json`, `critique.json`을 계획마다 보여 줍니다(로컬 사전 검토, 클라우드 최종 검토, 읽을 수 없는 기록은 오류로). 로컬 결과가 더 새롭거나 로컬이 막았으면 클라우드 칸에 "건너뜀"을 보여 주고, 클라우드 결과가 더 새로우면 그 결과를 보여 줍니다. 읽기 전용입니다.
 
 서버는 `127.0.0.1`에서만 열리고, 실행마다 새 토큰이 붙은 주소로만 접근할 수 있습니다.
 
@@ -153,7 +154,7 @@ run 전에 작업 파일을 규칙으로 검사합니다. 모델을 부르지 �
 - **경고:** 합격 검사가 없음(자동 수락 대상 아님), 검사 명령이 쓰는 추적 파일이 보호 경로 밖에 있음(예: `node checks/x.mjs`인데 `checks/`가 보호 경로에 없음), 검사 명령이 git에 없는 파일을 가리킴(오타, 커밋 전), `[Play]` 항목 수. 파일 찾기는 공백으로만 나누는 단순한 방식이라 따옴표 속 공백 경로나 `--opt=경로`는 놓칩니다.
 - **실패 이유는 사람이 봅니다:** 검사가 "기능이 없어서"가 아니라 오타나 도구 누락으로 실패해도 규칙으로는 구별하지 못합니다. 그래서 실패한 검사마다 출력 끝 2줄을 보여 주고, 전체 출력은 `check.json`과 `verify-<n>.out.txt`에 남깁니다.
 - 합격 검사는 run의 검증과 같은 Codex 샌드박스에서 한 번씩 돕니다. 저장소 설정의 `verify`는 기존 회귀 검사라 지금 통과하는 게 정상이므로 여기서는 돌리지 않습니다. 검사 중에는 run과 같은 저장소 잠금을 잡습니다.
-- 결과는 `%LOCALAPPDATA%\JevCode\a0\plans\<id>\`(`task.md` 사본, `check.json`, 검사 출력)에 남습니다. 지금은 기록만 하고, 계획 승인(v0.7 다음 단계)에서 "검사를 통과한 계획만 승인"으로 씁니다.
+- 결과는 `%LOCALAPPDATA%\JevCode\a0\plans\<id>\`(`task.md` 사본, `check.json`, 검사 출력)에 남습니다. `plan critique`와 `plan approve`는 이 검사를 통과한 계획만 받습니다.
 
 #### 계획 비판 (`jevcode plan critique <계획 ID> [--agent codex|claude] [--model <모델>] [--local-preflight]`)
 
@@ -162,7 +163,7 @@ run 전에 작업 파일을 규칙으로 검사합니다. 모델을 부르지 �
 - **반대 모델 강제:** `--agent codex`(기본)이면 `claude`, `--agent claude`이면 `codex`만 씁니다. 반대 모델이 없거나 한도 상태면 같은 모델로 폴백하지 않고 멈춥니다.
 - **격리:** AI 리뷰어와 같은 읽기 전용 격리(Claude `--restricted --tools Read Glob Grep`, Codex `--sandbox read-only`)로 저장소와 검사 스크립트를 읽습니다.
 - **판정(fail-closed):** `verdict: pass`이고 `blocking` 항목이 0개이며 요약이 있을 때만 통과(`exit 0`)합니다. 형식 오류, 프로세스 오류, 시간 초과, `blocking` 항목이 하나라도 있으면 미통과(`exit 1`)입니다.
-- **로컬 사전 거르기(선택):** `--local-preflight` 또는 `JEVCODE_LOCAL_PREFLIGHT=1`(전제: `JEVCODE_LOCAL_MODEL`)을 켜면 클라우드 호출 전에 로컬(Ollama)이 먼저 훑습니다. 로컬이 `revise`를 내면 클라우드 토큰을 쓰지 않고 즉시 중단(`critique-local.json`)하고, `pass`나 오류면 단독 통과시키지 않고 반대 클라우드 모델로 최종 비판합니다(비교용으로 `critique.json`의 `localPreflight`에 함께 기록).
+- **로컬 사전 거르기(선택):** `--local-preflight` 또는 `JEVCODE_LOCAL_PREFLIGHT=1`(전제: `JEVCODE_LOCAL_MODEL`)을 켜면 클라우드 호출 전에 로컬(Ollama)이 먼저 훑습니다. 이때만 Ollama thinking을 끕니다(`think: false`). 로컬이 `revise`를 내면 클라우드 토큰을 쓰지 않고 즉시 중단(`critique-local.json`)하고, `pass`나 오류면 단독 통과시키지 않고 반대 클라우드 모델로 최종 비판합니다(비교용으로 `critique.json`의 `localPreflight`에 함께 기록).
 - 결과는 같은 `plans/<id>/critique.json`에 남습니다. 클라우드 토큰을 사용합니다.
 
 #### 계획 승인·대기열·자동 수락 (`jevcode plan approve|list|run`, v0.7)
