@@ -10,6 +10,7 @@
 //   jevcode init --verify "npm test" [--verify ...] [--timeout-min 30]
 //   jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n]
 //               [--prompt-file f] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"
+//   jevcode plan check <task-file>   (v0.7: acceptance checks must fail on the current code)
 //   jevcode log [n] | show <id> | stats
 //   jevcode review <id> accept|reject [--cause <cause>] [reason]
 //   jevcode ui                      (local review screen, see ui.mjs)
@@ -27,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { CAUSES, FIELDS_SENT, buildState, formatDecision, providers, runShadow } from './decisions.mjs';
 import { ensureGate } from './gate.mjs';
 import { chooseReviewer, handoffText, readReview, reviewRun } from './review.mjs';
+import { judgePlan } from './plan.mjs';
 import { badProtectedRule, protectedHits, splitTask } from './taskfile.mjs';
 import { restoreToTree, snapshotTree } from './tree.mjs';
 import { runEnv } from './env.mjs';
@@ -624,6 +626,15 @@ function cmdInit(argv) {
   console.log(`configured ${repo}\n  verify: ${(opts.verify || []).join(' | ') || '(none)'}\n  unity check: ${opts.unity ? 'on (host-side recompile + console after each run)' : 'off'}\n  timeout: ${config[repoKey(repo)].timeoutMin} min`);
 }
 
+const isTracked = (repo, p) => {
+  try { return !!git(repo, ['ls-files', '--', p.replace(/\/+$/, '')], { GIT_LITERAL_PATHSPECS: '1' }); } catch { return false; }
+};
+
+function checkProtectedRules(repo, protectedPaths) {
+  const bad = protectedPaths.filter(badProtectedRule);
+  return { bad, untracked: protectedPaths.filter((p) => !bad.includes(p) && !isTracked(repo, p)) };
+}
+
 function newRunId() {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
@@ -667,10 +678,8 @@ async function cmdRun(argv) {
   const timeoutMs = +(opts['timeout-min'] || cfg.timeoutMin) * 60000;
 
   // Protecting a path that does not exist yet would let the agent create it unchecked (v0.7 D5).
-  const bad = protectedPaths.filter(badProtectedRule);
+  const { bad, untracked } = checkProtectedRules(repo, protectedPaths);
   if (bad.length) die(`보호 경로는 저장소 안의 상대 경로여야 합니다: ${bad.join(', ')}`);
-  const tracked = (p) => { try { return git(repo, ['ls-files', '--', p.replace(/\/+$/, '')], { GIT_LITERAL_PATHSPECS: '1' }); } catch { return ''; } };
-  const untracked = protectedPaths.filter((p) => !tracked(p));
   if (untracked.length) die(`보호 경로가 git에 추적되지 않습니다: ${untracked.join(', ')}\n  합격 검사 파일을 먼저 커밋한 뒤 run하세요.`);
 
   ensureLauncher();
@@ -1116,17 +1125,71 @@ function cmdStats() {
   }
 }
 
+// jevcode plan check <task-file> (design v0.7 step 2): rules only, no model. The acceptance checks
+// run once on the current code in the same sandbox as verification and must fail there.
+async function cmdPlan(argv) {
+  const { rest } = parseArgs(argv, {});
+  const [sub, file] = rest;
+  if (sub !== 'check' || !file) die('usage: jevcode plan check <task-file>');
+  const plan = splitTask(fs.readFileSync(file, 'utf8'));
+  const repo = repoRoot();
+  const cfg = readConfig()[repoKey(repo)] || { timeoutMin: 30 };
+  const { bad, untracked } = checkProtectedRules(repo, plan.protected);
+  const codex = plan.checks.length ? codexExe() : null;
+  if (plan.checks.length && !codex) die('Codex CLI 없음: 합격 검사를 격리 없이 돌리지 않으므로 계획을 검사할 수 없습니다.');
+  if (codex) checkSandboxGate(codex, codexVersion(codex));
+  const id = newRunId();
+  const planDir = path.join(ROOT, 'plans', id);
+  const runTemp = path.join(TEMP_ROOT, `plan-${id}`);
+  fs.mkdirSync(planDir, { recursive: true });
+  fs.copyFileSync(file, path.join(planDir, 'task.md'));
+  let results = [];
+  let treeChanged = [];
+  if (plan.checks.length) {
+    const release = acquireLock(repo, `plan-${id}`);
+    try {
+      fs.mkdirSync(runTemp, { recursive: true });
+      const before = snapshotTree(repo, planDir);
+      console.log(`  합격 검사 ${plan.checks.length}개를 지금 코드에서 돌립니다 (모두 실패해야 합니다)...`);
+      results = await runVerification({ repo, runDir: planDir, runTemp, env: runEnv(process.env, { TEMP: runTemp, TMP: runTemp }),
+        commands: plan.checks, timeoutMs: +cfg.timeoutMin * 60000, codex });
+      const after = snapshotTree(repo, planDir);
+      if (after !== before) {
+        treeChanged = treeDelta(repo, before, after).map((d) => d.path);
+        if (!restoreToTree(repo, planDir, before)) console.log('  ! 되돌리기 실패: 작업 트리를 직접 확인하세요.');
+      }
+    } finally {
+      release();
+      fs.rmSync(runTemp, { recursive: true, force: true });
+    }
+  }
+  const verdict = judgePlan({ ...plan, protectedPaths: plan.protected, bad, untracked, results, treeChanged, isTracked: (p) => isTracked(repo, p) });
+  const record = { id, repo, file: path.resolve(file), at: new Date().toISOString(), ...verdict,
+    checks: results, protected: plan.protected, reviewPoints: plan.reviewPoints };
+  fs.writeFileSync(path.join(planDir, 'check.json'), JSON.stringify(record, null, 2));
+  for (const r of results) {
+    console.log(`  ${r.status === 'failed' ? 'ok  ' : 'ERR '} ${r.status.padEnd(9)} ${r.command}`);
+    // Why it failed matters: a check must fail because the feature is missing, not because of a typo.
+    if (r.status === 'failed') for (const l of r.tail.split('\n').slice(-2)) console.log(`         | ${l.slice(0, 200)}`);
+  }
+  for (const e of verdict.errors) console.log(`  오류: ${e}`);
+  for (const w of verdict.warnings) console.log(`  경고: ${w}`);
+  console.log(verdict.ok ? `  계획 검사 통과 (${id})` : `  계획 검사 실패 (${id})`);
+  console.log(`  기록: ${planDir}`);
+  if (!verdict.ok) process.exit(1);
+}
+
 // ---------------------------------------------------------------- main
 
 const [command, ...argv] = process.argv.slice(2);
 const commands = {
   init: cmdInit, run: cmdRun, log: cmdLog, show: cmdShow, review: cmdReview, bypass: cmdBypass,
-  stats: cmdStats, decide: cmdDecide,
+  stats: cmdStats, decide: cmdDecide, plan: cmdPlan,
   ui: async () => (await import('./ui.mjs')).start(),
   'check-unity': cmdCheckUnity,
 };
 if (!commands[command]) {
-  console.log('usage: jevcode init|run|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
+  console.log('usage: jevcode init|run|plan check <file>|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
   process.exit(command ? 1 : 0);
 }
 await commands[command](argv);

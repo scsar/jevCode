@@ -309,3 +309,31 @@ test('sandbox gate runs once per Codex version and caches only accepted verdicts
   assert.deepEqual([again.ok, again.cached, calls], [true, true, 2], 'a copied cache file for another version was not trusted');
   assert.equal(ensureGate({ dir, version: '1.0.1', runGate: () => {} }).ok, false, 'a new version with no result is not trusted');
 });
+
+test('plan check: acceptance checks must fail now, check files should be protected', async () => {
+  const { checkFiles, judgePlan } = await import('../plan.mjs');
+  const tracked = new Set(['checks/x.mjs', 'src/a.js', 'run.ps1']);
+  const isTracked = (p) => tracked.has(p.replace(/\\/g, '/'));
+  assert.deepEqual(checkFiles('node ./checks/x.mjs --flag src/a.js missing.js', isTracked), ['checks/x.mjs', 'src/a.js']);
+  assert.deepEqual(checkFiles("powershell -File 'run.ps1'; npm test", isTracked), ['run.ps1']);
+
+  const base = { task: '본문\n', checks: ['node checks/x.mjs'], protectedPaths: ['checks/'], reviewPoints: [], isTracked };
+  const good = judgePlan({ ...base, results: [{ command: 'node checks/x.mjs', status: 'failed' }] });
+  assert.deepEqual([good.ok, good.errors, good.warnings], [true, [], []]);
+  const passing = judgePlan({ ...base, results: [{ command: 'node checks/x.mjs', status: 'passed' }] });
+  assert.equal(passing.ok, false, 'a check that already passes catches nothing');
+  assert.equal(judgePlan({ ...base, results: [{ command: 'c', status: 'timed_out' }] }).ok, false);
+  assert.equal(judgePlan({ ...base, results: [], treeChanged: ['out.txt'] }).ok, false);
+  assert.equal(judgePlan({ ...base, untracked: ['checks/'] }).ok, false);
+  assert.equal(judgePlan({ ...base, task: '  \n' }).ok, false);
+  const loose = judgePlan({ ...base, protectedPaths: [], results: [{ command: 'node checks/x.mjs', status: 'failed' }] });
+  assert.equal(loose.ok, true);
+  assert.match(loose.warnings.join('\n'), /보호 경로 밖.*checks\/x\.mjs/);
+  const none = judgePlan({ ...base, checks: [], reviewPoints: ['[Play] 확인', '다른 것'] });
+  assert.equal(none.ok, true);
+  assert.match(none.warnings.join('\n'), /자동 수락 대상이 아닙니다/);
+  assert.match(none.warnings.join('\n'), /\[Play\] 항목 1개/);
+  const typo = judgePlan({ ...base, checks: ['node checks/missng.mjs'], results: [{ command: 'node checks/missng.mjs', status: 'failed' }] });
+  assert.equal(typo.ok, true);
+  assert.match(typo.warnings.join('\n'), /git에 없는 파일.*checks\/missng\.mjs/, 'a check failing on a typo is flagged');
+});
