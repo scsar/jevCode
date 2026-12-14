@@ -1,9 +1,8 @@
-// `jevcode ui`: local review screen for A0 (design v0.5, section 12.A0).
+// `jevcode ui`: local review screen (design v0.6).
 //
 // Serves ui.html on 127.0.0.1 with a per-launch token, reads the same JSONL files as the CLI and
-// appends reviews / bypasses in the same format, plus two measurement fields the CLI cannot
-// capture well: `explainable` (could the cause be understood from this screen alone) and
-// `viewedMs` (time from opening a run to submitting its review).
+// appends reviews / bypasses in the same format. Each run's AI review (review.mjs) is shown next
+// to its review points.
 
 import { exec, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -11,7 +10,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CAUSES, QUESTIONS, evaluate } from './decisions.mjs';
+import { CAUSES, QUESTIONS } from './decisions.mjs';
+import { readReview } from './review.mjs';
 import { rejectedTwins, taskText } from './twins.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -24,7 +24,6 @@ const FILES = {
   commits: path.join(ROOT, 'commits.jsonl'),
   reverts: path.join(ROOT, 'reverts.jsonl'),
 };
-const FAILED = new Set(['failed', 'timed_out', 'unknown']);
 
 function readJsonl(file) {
   if (!fs.existsSync(file)) return [];
@@ -313,8 +312,8 @@ function listRuns() {
     commit: commits.get(r.id) || null,
     reverted: !!revertRecord(r.id),
     humanTasks: /사람이 할 일/.test(r.lastMessage || ''),
-    // Hidden until the run is reviewed (blind review), same as the detail endpoint.
-    shadow: reviews.has(r.id) ? decisions.get(r.id) || {} : {},
+    shadow: decisions.get(r.id) || {},
+    aiFails: (readReview(path.join(ROOT, 'runs', r.id))?.points || []).filter((p) => p.status === 'fail').length,
   }));
 }
 
@@ -325,49 +324,19 @@ function runDetail(id) {
   const patchFile = path.join(dir, 'diff.patch');
   const patch = fs.existsSync(patchFile) ? fs.readFileSync(patchFile, 'utf8') : null;
   const review = latestReviews().get(id) || null;
-  const decisions = readJsonl(FILES.decisions).filter((d) => d.runId === id);
   return {
     run,
     prompt: taskText(ROOT, run),
     // Earlier runs rejected for the agent's work with the very same task: shown so a re-pasted old
     // command is visible from the record itself.
-    twins: rejectedTwins({ root: ROOT, runs: readJsonl(FILES.runs), reviews: latestReviews(), repo: run.repo, task: taskText(ROOT, run), beforeId: run.id }),
+    twins: rejectedTwins({ root: ROOT, runs: readJsonl(FILES.runs), reviews: latestReviews(), repo: run.repo, task: run.baseTask ?? taskText(ROOT, run), beforeId: run.id }),
     review,
-    // Blind review is enforced here, not only on screen: answers leave the server after the review.
-    decisions: review ? decisions : [],
-    decisionCount: decisions.length,
+    aiReview: readReview(dir),
+    decisions: readJsonl(FILES.decisions).filter((d) => d.runId === id),
     verificationTails: run.verification.map((_, i) => readTail(path.join(dir, `verify-${i}.out.txt`), 60)),
     patch: patch && patch.length > 400_000 ? `${patch.slice(0, 400_000)}\n[truncated in UI]` : patch,
     hasRawEvents: fs.existsSync(path.join(dir, 'events.jsonl')),
     dir,
-  };
-}
-
-function stats() {
-  const runs = readJsonl(FILES.runs);
-  const reviews = latestReviews();
-  const bypasses = readJsonl(FILES.bypasses).length;
-  // A0 metric 2: failed/timed-out/unknown or rejected runs whose cause was explainable from the record.
-  const troubled = runs.filter((r) => FAILED.has(r.executionOutcome) || reviews.get(r.id)?.decision === 'rejected');
-  const judged = troubled.filter((r) => typeof reviews.get(r.id)?.explainable === 'boolean');
-  const explainable = judged.filter((r) => reviews.get(r.id).explainable).length;
-  const viewed = [...reviews.values()].map((v) => v.viewedMs).filter((ms) => typeof ms === 'number');
-  const median = (xs) => {
-    if (!xs.length) return null;
-    const s = [...xs].sort((a, b) => a - b);
-    return s[Math.floor(s.length / 2)];
-  };
-  return {
-    runs: runs.length,
-    reviewed: runs.filter((r) => reviews.has(r.id)).length,
-    bypasses,
-    bypassRatio: runs.length + bypasses ? bypasses / (runs.length + bypasses) : null,
-    troubled: troubled.length,
-    explainableJudged: judged.length,
-    explainableRatio: judged.length ? explainable / judged.length : null,
-    medianReviewMs: median(viewed),
-    reviewTimeSamples: viewed.length,
-    eval: evaluate(runs, [...reviews.values()], readJsonl(FILES.decisions)),
   };
 }
 
@@ -407,7 +376,6 @@ export async function start() {
       const parts = url.pathname.split('/').filter(Boolean);
       if (req.method === 'GET' && url.pathname === '/api/meta') return send(res, 200, { causes: CAUSES, causeText: QUESTIONS.failure_cause.criteria });
       if (req.method === 'GET' && url.pathname === '/api/runs') return send(res, 200, listRuns());
-      if (req.method === 'GET' && url.pathname === '/api/stats') return send(res, 200, stats());
       const findRun = (id) => readJsonl(FILES.runs).find((r) => r.id === id);
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'runs' && parts[3] === 'commit-check') {
         const run = findRun(parts[2]);
@@ -440,10 +408,8 @@ export async function start() {
         if (!readJsonl(FILES.runs).some((r) => r.id === parts[2])) return send(res, 404, { error: 'no run' });
         const review = {
           id: parts[2], decision: body.decision, cause: body.cause || null,
-          explainable: typeof body.explainable === 'boolean' ? body.explainable : null,
           reason: String(body.note || '').slice(0, 2000) || null,
-          viewedMs: Number.isFinite(body.viewedMs) ? Math.round(body.viewedMs) : null,
-          // Which review points (from the task file) were ticked; reference only, not an A0 label.
+          // Which review points (from the task file) the person ticked as checked.
           ...(Array.isArray(body.checklist) ? { checklist: body.checklist.slice(0, 30).map(Boolean) } : {}),
           source: 'ui', at: new Date().toISOString(),
         };
@@ -466,4 +432,5 @@ export async function start() {
   const link = `${origin}/?t=${token}`;
   console.log(`jevcode ui: ${link}\n(Ctrl+C to stop)`);
   if (!process.env.JEVCODE_UI_NO_OPEN) exec(`start "" "${link}"`);
+  return server;
 }

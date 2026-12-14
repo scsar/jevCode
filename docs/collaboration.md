@@ -13,7 +13,7 @@
 | 사용자 | 게임 방향과 설계 결정, run 실행, Play, **판정(수락·거절)**, 커밋·푸시 | - |
 | Claude(이 대화) | 설계 정리와 문서 기록, run 명령 작성(`docs/runs/<id>.md`), 명령을 코드와 대조, 리뷰 근거 모으기(시뮬레이터 실행, diff 읽기), jevcode 도구 개선 | 게임 코드를 직접 고치지 않는다(코드는 run으로만 바뀐다). 판정을 대신하지 않는다 |
 | Codex 에이전트(jevcode run) | 명령대로 `src/Core`, `src/Core.Sim`, Unity 코드와 테스트를 바꾸고, 마지막 메시지에 검증 근거를 남긴다 | `.git` 쓰기, 커밋, 범위 밖 수정 |
-| jevcode | 격리 실행, 스냅숏·diff 기록, 검증(dotnet test, Unity 재컴파일), 리뷰 화면, shadow 판단(Jev, rules) 기록 | 판정 |
+| jevcode | 격리 실행, 스냅숏·diff 기록, 검증(dotnet test, Unity 재컴파일), 검증 실패 1회 재시도, AI 리뷰(다른 모델이 리뷰 포인트 대조), 리뷰 화면, shadow 판단(opt-in) 기록 | 판정 |
 
 ## 한 사이클
 
@@ -25,7 +25,7 @@
 5. 커밋             명령 파일을 run 전에 커밋한다(커밋하지 않으면 run의 diff에 섞인다)
 6. run              jevcode run --tag <feature|fix|retry> --prompt-file docs/runs/<id>.md
 7. 근거 모으기       시뮬레이터 출력, 리뷰 화면(공개 API, 삭제된 테스트, 기존 동작 변경), 근거 표, Play
-8. 판정             사람이 먼저 정한다(블라인드). 체크리스트는 실제로 근거를 본 항목만 체크하고, 메모를 남긴다
+8. 판정             AI 리뷰의 실패·확인 불가 항목과 [Play] 항목을 사람이 확인하고 정한다(v0.6, 블라인드 없음). 체크리스트는 실제로 근거를 본 항목만 체크하고, 메모를 남긴다
 9. 수락·커밋 또는 거절·되돌림   리뷰 화면에서
 10. 기록            next-runs.md에 결과·Play 메모·비용, ai-design.md 단계 표, overview.md 다음 할 일
 ```
@@ -135,8 +135,8 @@ Unity 연결(U 단계)은 필요할 때 사이에 끼운다.
 
 **jevcode 쪽**
 
-- Jev 평가: 거절 30건(따로 볼 run 제외)이 쌓이면 같은 E1–E4로 다시. 그 전에 할 수 있는 것: 상태 v2(diff 일부, 테스트 변경, 리뷰 포인트를 넣은 입력)로 지난 run을 소급 질의해 비교(설계는 정리됨, 구현 전).
-- v0.6 후보: 자체 격리(run을 별도 작업 트리에서), 인계, 리뷰 요점마다 Jev 점수, `jevcode flag`(따로 볼 run을 데이터로).
+- v0.6(2026-12-14): Jev 라벨 평가를 그만두고 AI 리뷰어 + 검증 실패 1회 재시도로 전환. 실제 프로젝트(behind-the-curtain)에서 AI 리뷰 근거가 쓸 만한지 확인하는 것이 다음이다.
+- 후보: 자체 격리(run을 별도 작업 트리에서, Codex CLI 의존 제거).
 
 **정해야 할 것(열린 질문, `ai-design.md`)**
 
@@ -152,7 +152,7 @@ Unity 연결(U 단계)은 필요할 때 사이에 끼운다.
 |---|---|
 | `jevcode/docs/overview.md` | 왜 하는가, 목적, A0 결과, 다음 할 일 요약 |
 | `jevcode/docs/collaboration.md` | 이 문서: 작업 방식, 진행, 앞으로 |
-| `jevcode/docs/design/JevCode_System_Design_v0.5.md` | jevcode 설계, A0 평가 기준과 결과(10.2, 10.2a) |
+| `jevcode/docs/design/JevCode_System_Design_v0.6.md` | jevcode 설계, AI 리뷰어·재시도(10.0, 11.0), A0 평가 기준과 결과(10.2, 10.2a) |
 | `jevcode/a0/README.md` | jevcode 사용법(명령 파일, 리뷰 포인트, 환경 변수, 회귀 테스트) |
 | `behind-the-curtain/docs/ai-design.md` | 인형 AI 설계, 정한 것, 단계 표, 열린 질문 |
 | `behind-the-curtain/docs/next-runs.md` | run 목록과 결과, 명령·리뷰 포인트 쓰는 원칙 |

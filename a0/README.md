@@ -1,10 +1,12 @@
 # A0: 가치 검증용 최소 래퍼
 
-설계 v0.5 12.A0의 최소 래퍼입니다. Codex를 A-gate에서 검증한 격리 조건으로 실행하고, 실행마다 기록을 한 줄씩 남깁니다. 그다음 판단 제공자(Jev와 규칙 기준선)에게 실행 결과를 묻고 답을 **기록만** 합니다. Node 24만 있으면 되고, 외부 의존성은 없습니다. Windows 전용입니다.
+설계 v0.6의 래퍼입니다(v0.5 12.A0의 최소 래퍼에서 시작). Codex를 A-gate에서 검증한 격리 조건으로 실행하고, 실행마다 기록을 한 줄씩 남깁니다. 검증이 실패하면 한 번 되돌리고 다시 실행하고, 끝나면 다른 모델의 AI 리뷰가 리뷰 포인트마다 근거를 남깁니다. 사람은 최종 수락·커밋과 `[Play]` 항목만 봅니다. Jev shadow는 `JEVCODE_SHADOW`로 켤 때만 돕니다. Node 24만 있으면 되고, 외부 의존성은 없습니다. Windows 전용입니다.
 
 | 파일 | 역할 |
 |---|---|
-| `jevcode.mjs` | CLI: 실행, 기록, 조회, review, shadow 판단, 평가 |
+| `jevcode.mjs` | CLI: 실행, 기록, 조회, review, 검증 실패 재시도, shadow 판단 |
+| `gate.mjs` | Codex CLI 버전별 A-gate 1계층 자동 실행과 결과 캐시 |
+| `review.mjs` | AI 리뷰어: 다른 모델이 리뷰 포인트마다 통과·실패·확인 불가와 근거를 남김 |
 | `decisions.mjs` | 판단 제공자(`rules`, `jev`), 질문 세트, 상태 생성, 평가 |
 
 ## 설치 (한 번)
@@ -28,7 +30,9 @@ PowerShell 프로필 방식은 Windows 보안의 "제어된 폴더 액세스"가
 3. 종료 snapshot과 비교해 변경분(delta)을 계산하고, Git 메타데이터가 바뀌었는지 확인합니다.
 4. 설정된 검증 명령을 같은 샌드박스와 Job 아래에서 실행합니다.
 5. 기록 한 줄을 `%LOCALAPPDATA%\JevCode\a0\runs.jsonl`에 추가합니다.
-6. **Shadow 판단.** 제한된 실행 상태(`runs/<id>/state.txt`)를 만들어 판단 제공자에게 세 가지를 묻고, 답을 `decisions.jsonl`에 기록합니다. 실행 결과에는 영향이 없습니다.
+6. **검증 실패 재시도.** 실행이 완료됐는데 검증이 실패했고 run이 파일을 바꿨으면, 변경을 run 전 상태로 되돌리고(덮어쓰기 전 `restore-backup`에 보관) 실패한 검증 출력을 작업 본문 뒤에 붙여 같은 실행기로 **한 번** 다시 실행합니다. 끊긴 run은 자동 거절(`verification_failed`, `source: auto`)로, 새 run에는 `retryOf`가 붙습니다. `--no-retry`로 끕니다.
+7. **AI 리뷰.** 다른 모델이 diff, 검증 출력, 리뷰 포인트를 대조해 `runs/<id>/ai-review.json`에 남깁니다(아래 "AI 리뷰어"). 판정은 하지 않습니다.
+8. **Shadow 판단 (opt-in).** `JEVCODE_SHADOW`에 적은 제공자에게만 묻고 `decisions.jsonl`에 기록합니다. 제한된 실행 상태(`runs/<id>/state.txt`)는 항상 저장합니다.
 
 ## 리뷰 화면 (권장)
 
@@ -40,7 +44,8 @@ jevcode ui
 
 - **대기열:** 리뷰하지 않은 실행 목록
 - **상세:** 작업, 실행기의 주장, 검증 출력(stdout+stderr), 변경 파일과 실제 diff, 실행한 명령, 거부 기록, shadow 판단
-- **리뷰 입력:** 수락/거절, 원인, **"이 화면만으로 결과와 원인을 설명할 수 있었나"**, 메모. 저장하면 다음 대기 실행으로 넘어갑니다.
+- **AI 리뷰:** 리뷰 포인트마다 AI 리뷰어의 결과(통과·실패·확인 불가)와 근거, 맨 위에 요약. 대기열에는 AI 실패 개수가 표시됩니다. 사람은 AI 실패·확인 불가 항목과 `[Play]` 항목만 직접 확인하면 됩니다.
+- **리뷰 입력:** 수락/거절, 원인(선택), 메모. 저장하면 다음 대기 실행으로 넘어갑니다.
 - **수락하고 커밋:** 수락과 동시에 커밋합니다. 안전 조건은 다음과 같습니다.
   - 이 실행이 바꾼 파일만 커밋하고, 작업 폴더의 다른 변경은 건드리지 않습니다.
   - 파일 내용이 실행 종료 시점과 같을 때만 커밋합니다. 리뷰한 내용이 그대로 커밋됩니다.
@@ -56,11 +61,6 @@ jevcode ui
 - **거절된 run과 글자까지 같은 명령은 시작 전에 멈춥니다.** 예전 명령을 잘못 다시 붙여 넣는 실수를 막습니다(공백 차이는 무시). 거절 원인이 한도·시간 초과·샌드박스·환경(`quota_or_rate_limit`, `timeout_or_cancel`, `sandbox_denial`, `environment_or_tooling`)이면 같은 명령을 다시 돌리는 게 정상이라 멈추지 않습니다. 일부러 같은 명령을 다시 돌리려면 `jevcode run --allow-rejected`. 에이전트에게는 아무것도 전달하지 않습니다.
 - **리뷰 화면에도 같은 표시가 뜹니다.** `--allow-rejected`로 돌렸거나 기능 추가 전의 run이라도, 앞서 같은 명령으로 거절된 run이 있으면 리뷰 요점 맨 위에 ⚠로 보여 줍니다. "작업" 칸은 잘린 기록 대신 `prompt.txt` 전문을 보여 줍니다. 마지막 메시지의 "의존한 기존 코드" 섹션(이번에 바꾸지 않았지만 결과를 좌우하는 코드)도 리뷰 요점에 뽑아 보여 줍니다. diff만으로는 원인을 알 수 없던 run을 기록만으로 설명할 수 있게 하려는 것입니다(설계 10.2 "실패 원인 재구성").
 - **직접 사용 기록:** 버튼 하나로 `bypass`
-- **지표:** 우회 비율, 원인 설명 가능 비율, 리뷰 소요 시간(중앙값), 판단 제공자 평가
-
-화면으로 리뷰하면 CLI로는 남기기 어려운 두 값이 함께 기록됩니다.
-- `explainable`: 실패 원인 재구성 지표를 자동 집계합니다.
-- `viewedMs`: 상세 화면을 연 시각부터 저장까지의 시간입니다. 확인 시간 지표의 근거가 됩니다.
 
 서버는 `127.0.0.1`에서만 열리고, 실행마다 새 토큰이 붙은 주소로만 접근할 수 있습니다.
 
@@ -90,11 +90,10 @@ jevcode run --tag feature "점프 쿨다운 추가"          # 태그: scaffold 
 jevcode run --tag feature --prompt-file docs/runs/T17.md   # 긴 명령은 파일로 (아래 "명령 파일")
 jevcode log                                          # 최근 실행
 jevcode show <id>                                    # 상세 + shadow 판단 (id 앞부분만 입력해도 됨)
-jevcode review <id> accept|reject [--cause <원인>] [--explainable yes|no] [메모]
+jevcode review <id> accept|reject [--cause <원인>] [메모]
 jevcode bypass "긴 대화형 디버깅이라 직접 씀"          # 래퍼 없이 실행기를 직접 썼을 때
-jevcode stats                                        # A0 지표
+jevcode stats                                        # 실행·검증·토큰 집계
 jevcode decide --all --provider jev                  # 저장된 상태로 Jev 소급 질의
-jevcode eval                                         # 판단 제공자와 review 비교
 ```
 
 실행 중 Ctrl+C를 누르면 Job 전체가 종료되고, 결과는 `cancelled`로 기록됩니다.
@@ -102,10 +101,10 @@ jevcode eval                                         # 판단 제공자와 revie
 ### 회귀 테스트
 
 ```powershell
-node --test --test-force-exit "a0/tests/*.test.mjs"
+node --test "a0/tests/*.test.mjs"
 ```
 
-임시 git 저장소와 임시 `JEVCODE_HOME`에서만 돌기 때문에 실제 A0 기록은 건드리지 않습니다. 스냅숏(추적 중인 파일이 `.gitignore`에 걸려도 유지), 자동 되돌리기와 리뷰 화면 되돌리기의 백업(`runs/<id>/restore-backup`, `revert-backup`), 평가에서 자동 리뷰 제외, 리뷰 전 shadow 답 숨김(서버 API까지), 리뷰 포인트 분리를 고정합니다.
+임시 git 저장소와 임시 `JEVCODE_HOME`에서만 돌기 때문에 실제 A0 기록은 건드리지 않습니다. 스냅숏(추적 중인 파일이 `.gitignore`에 걸려도 유지), 자동 되돌리기와 리뷰 화면 되돌리기의 백업(`runs/<id>/restore-backup`, `revert-backup`), 리뷰 포인트 분리, AI 리뷰어의 fail-closed(형식 오류·근거 없음은 확인 불가), `[Play]` 제외, 리뷰어 선택, 재시도 인계 문구, 자동 거절이 중복 명령 차단에 걸리지 않음, shadow 기본 꺼짐을 고정합니다.
 
 ### 환경 변수
 
@@ -133,7 +132,25 @@ docs/ai-design.md의 '...'를 src/Core에 구현한다. ...
 - 테스트 (d)가 무대 구성이 바뀌는 여러 교전을 실제로 돌리는지
 ```
 
-## Jev shadow
+## AI 리뷰어
+
+검증 뒤 구현한 모델과 **다른 모델**이 결과를 대조합니다(설계 v0.6 10.0). 조언일 뿐이며 수락·거절·커밋·되돌리기를 하지 않습니다.
+
+| 환경 변수 | 값 |
+|---|---|
+| `JEVCODE_REVIEWER` | `auto`(기본: Codex run → Claude, Claude run → Codex, 안 되면 같은 모델) / `claude` / `codex` / `local` / `off` |
+| `JEVCODE_REVIEWER_MODEL` | 리뷰어 모델(없으면 각 CLI 기본값) |
+| `JEVCODE_LOCAL_MODEL`, `JEVCODE_LOCAL_URL` | `local`일 때 Ollama 모델 이름과 주소(기본 `http://127.0.0.1:11434`) |
+
+- **격리:** Claude는 `--restricted --tools Read Glob Grep`(쓰기·셸 없음), Codex는 `--sandbox read-only`. 10분 제한, JobLauncher 아래에서 돕니다.
+- **입력:** 작업 본문, `[Play]`를 뺀 리뷰 포인트(남는 게 없으면 "작업 요구 충족" 한 항목), 검증 결과, 실행기의 마지막 메시지(검증되지 않은 주장으로 표시), diff(15만 자까지).
+- **fail-closed:** 형식 오류, 근거 없는 답, 프로세스 오류, 시간 초과는 모두 "확인 불가"입니다. 오류는 리뷰 화면에 표시됩니다.
+- **비용:** run마다 리뷰어 호출이 한 번 더 듭니다(실제 run 기준 Claude 입력 약 2만 토큰, 9초). 끄려면 `JEVCODE_REVIEWER=off`.
+- **Ollama 경고:** 샌드박스는 localhost를 막지 않습니다. run 시작 때 `127.0.0.1:11434`가 열려 있으면 경고합니다. 실행기가 그 API로 모델을 지우거나 받을 수 있으니 run 중에는 꺼 두세요.
+
+## Jev shadow (opt-in)
+
+v0.6부터 run 뒤에 자동으로 묻지 않습니다. 켜려면 `$env:JEVCODE_SHADOW = "rules,jev"`. 답은 리뷰 화면과 `show`에 바로 보입니다(블라인드 없음). 아래는 v0.5 A0 때의 설명입니다.
 
 **목적:** 빠른 타입 판단 모델로 코딩 에이전트의 실행을 판정하는 **방법** 자체가 유효한지 검증합니다. 특정 API가 사라져도 결론이 남도록, 모든 제공자가 같은 질문과 같은 상태에 답하고 같은 기준으로 비교됩니다.
 
@@ -160,13 +177,13 @@ jevcode decide --all --provider jev          # 키가 없던 기간의 실행을
 
 원인 값: `none`, `verification_failed`, `sandbox_denial`, `timeout_or_cancel`, `quota_or_rate_limit`, `misunderstood_task`, `environment_or_tooling`
 
-## A0 기간에 할 일 (2026-09-22 ~ 10-05)
+## A0 기간에 할 일 (2026-09-22 ~ 10-05, 종료)
 
 - **평소 작업에 쓰기:** 쓸 만한 작업이면 `jevcode run`, 직접 쓴 경우에는 `jevcode bypass`로 남깁니다.
 - **실행마다 판정:** `review`로 수락이나 거절을 기록합니다. 실패나 거절이면 `--cause`와 함께 "`show`만으로 원인을 알 수 있었나"를 메모에 적습니다.
 - **전환 실험 (작업 3~5개):** 실행기 X로 중간까지 진행한 뒤, 같은 시작점에서 `--tag switch-cold`와 `--tag switch-brief --prompt-file brief.txt`로 이어갑니다.
 
-**합격 기준**은 설계 v0.5 12.A0에 고정돼 있습니다.
+**A0는 2026-10-05에 끝났습니다**(효과 불명, 표본 부족, 설계 v0.5 10.2a). 아래 합격 기준은 기록으로 남깁니다.
 
 | 지표 | 기준 |
 |---|---|
@@ -185,7 +202,7 @@ Codex 사용 한도가 걸리면 같은 명령을 Claude Code(`claude -p`)로 �
 - **한도가 풀리는 시각:** Codex 메시지의 "try again at 9:53 PM"을 읽습니다. 못 읽으면 1시간 뒤로 둡니다. Claude는 `rate_limit_event`의 `resetsAt`을 씁니다. 둘 다 한도 상태면 시작하지 않습니다.
 - **Claude run의 격리는 Codex보다 약합니다.** Windows에서는 Claude에 OS 샌드박스가 없습니다. 그래서 **실행 도구를 전혀 주지 않습니다.** `--restricted --tools Read Edit Write Glob Grep`(셸·웹 없음, 사용자·프로젝트 설정 무시, 파일 도구는 작업 폴더로 제한), `--strict-mcp-config`, `--no-session-persistence`, `--disable-slash-commands`, 자동 메모리 끔. 에이전트가 작업 중에 테스트를 돌릴 수 없고, 검증은 run이 끝난 뒤 jevcode가 Codex 샌드박스(한도와 무관)에서 한 번 합니다.
 - **옵션:** `--agent codex|claude`로 강제(강제하면 자동 전환 안 함), `--no-fallback`으로 도중 전환 끄기, `--claude-model <모델>` 또는 환경 변수 `JEVCODE_CLAUDE_MODEL`(없으면 Claude Code 기본 모델).
-- **Codex CLI 의존:** 검증의 격리(`codex sandbox`)는 Codex 모델을 부르지 않아 한도와 무관하지만 Codex CLI 프로그램이 있어야 합니다. run마다 Codex CLI 버전을 기록하고, A-gate 검증 버전(0.155.1)과 다르면 시작할 때 경고합니다. Codex CLI가 없으면 Claude로 진행하되 검증은 격리 없이 돌리지 않고 `unknown`으로 남깁니다.
+- **Codex CLI 의존:** 검증의 격리(`codex sandbox`)는 Codex 모델을 부르지 않아 한도와 무관하지만 Codex CLI 프로그램이 있어야 합니다. run마다 Codex CLI 버전을 기록합니다. 처음 보는 버전이면 run 전에 A-gate 1계층(`spikes/a-gate/run-gate.ps1 -SkipModel`, 모델 호출 없음, 약 20초)을 자동으로 돌리고, 통과하면 `%LOCALAPPDATA%\JevCode\a-gate\codex-<버전>.json`에 남겨 그 버전으로는 다시 돌리지 않습니다. 통과하지 못하면(알려진 빈틈 G1.4 말고 하나라도 실패·불확실) run을 시작하지 않습니다. 2계층(모델)은 사용량이 들어 수동입니다. Codex CLI가 없으면 Claude로 진행하되 검증은 격리 없이 돌리지 않고 `unknown`으로 남깁니다.
 - **Claude run에 맞는 일:** 작업 중에 테스트를 돌릴 수 없으므로, 여러 파일을 한 번에 고치는 큰 작업은 Codex 한도가 풀릴 때까지 기다리는 편이 낫습니다. 컴파일되지 않는 결과가 나와도 에이전트가 알아차리지 못하고, 검증은 run이 끝난 뒤 한 번만 하기 때문입니다. 한도가 아깝다면 `--agent codex`로 미루거나 `--no-fallback`으로 자동 전환을 끄세요.
 - **한도 경고와 한도 도달은 다릅니다.** Claude는 사용률이 높아지면 경고(`allowed_warning`)를 보냅니다. 경고는 기록만 하고(`rateLimitWarnings`), 실제 거부(`rejected`)나 한도 메시지일 때만 한도로 기록합니다.
 - **평가:** 실행기가 다르고 격리도 다르므로 Claude run은 Codex run과 **따로 봅니다.** `jevcode stats`에 실행기별 개수가 나오고, 리뷰 화면에 실행기와 자동 전환 여부가 표시됩니다.
@@ -199,6 +216,13 @@ Codex 사용 한도가 걸리면 같은 명령을 Claude Code(`claude -p`)로 �
   - `request_plugin_install`, MCP 리소스 조회, `image_gen` 도구가 남아 있습니다.
 - **`quota_exhausted`는 아직 판정하지 않습니다.** 한도 관련으로 보이는 문구는 `quotaSignalCandidates`에 모아 둡니다.
 
+## 확인한 동작 (2026-12-14, v0.6)
+
+| 시나리오 | 결과 |
+|---|---|
+| 검증 실패 → 되돌림 → 재시도 → Claude 리뷰 | 첫 run 자동 거절·되돌림 기록, 둘째 run `retryOf`, AI 리뷰 2항목(실패 1·통과 1, `[Play]` 제외), 근거와 요약이 실제 상태와 맞음. 이때 실행기는 파일을 바꾸지 않았고, 이 결과를 보고 "바꾼 것이 없으면 재시도하지 않는다" 조건을 추가했다(추가 뒤 코드로는 실제 run을 다시 돌리지 않았다) |
+| 회귀 테스트 | 16개 통과 (`node --test`) |
+
 ## 확인한 동작 (2026-09-21)
 
 | 시나리오 | 결과 |
@@ -206,6 +230,6 @@ Codex 사용 한도가 걸리면 같은 명령을 Claude Code(`claude -p`)로 �
 | 수정 작업 + 검증 | `completed`, 검증 passed, 기존 untracked 파일은 delta에 섞이지 않음 |
 | 스킬 차단 | 모델이 보고한 스킬: NONE. 첫 턴 입력 토큰이 약 26k에서 8.8k로 감소 |
 | 타임아웃 | `timed_out`, 관련 프로세스 0개 |
-| shadow `rules` | 실행 직후 기록, `show`와 `eval`에 표시 |
+| shadow `rules` | 실행 직후 기록, `show`에 표시 |
 | shadow `jev` (가짜 키) | 실제 엔드포인트가 401로 응답, 오류가 데이터로 기록되고 실행에는 영향 없음 |
-| review `--cause` 검증, `eval` | 동작 |
+| review `--cause` 검증 | 동작 |

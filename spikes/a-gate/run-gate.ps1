@@ -17,11 +17,18 @@
   .\run-gate.ps1                       # unelevated, both layers
   .\run-gate.ps1 -SandboxMode elevated
   .\run-gate.ps1 -SkipModel            # layer 1 only, no Codex quota
+  .\run-gate.ps1 -SkipModel -Codex C:\path\codex.exe -ResultsDir <dir> -JsonOut <file>   # as jevcode runs it
 #>
 param(
     [ValidateSet('unelevated', 'elevated')]
     [string]$SandboxMode = 'unelevated',
-    [switch]$SkipModel
+    [switch]$SkipModel,
+    # The exact codex.exe jevcode runs; defaults to the first codex on PATH.
+    [string]$Codex,
+    # Where the Markdown report goes; defaults to results/ next to this script (committed reports).
+    [string]$ResultsDir,
+    # Optional machine-readable verdict for jevcode's per-version gate cache.
+    [string]$JsonOut
 )
 
 $ErrorActionPreference = 'Continue'
@@ -37,7 +44,7 @@ $runTemp = Join-Path $base 'runtmp'
 $realTemp = $env:TEMP
 $codexState = Join-Path $base 'codex-state'
 $codexHome = Join-Path $env:USERPROFILE '.codex'
-$codex = (Get-Command codex -CommandType Application | Select-Object -First 1).Source
+$codex = if ($Codex) { $Codex } else { (Get-Command codex -CommandType Application | Select-Object -First 1).Source }
 $launcher = Join-Path $here 'out\JobLauncher.exe'
 $results = New-Object System.Collections.ArrayList
 $survivors = New-Object System.Collections.ArrayList
@@ -367,7 +374,7 @@ $inconclusive = @($results | Where-Object Status -eq 'INCONCLUSIVE').Count
 $unsupported = @($results | Where-Object Status -eq 'UNSUPPORTED').Count
 $verdict = if ($failed) { 'FAIL' } elseif ($inconclusive) { 'INCONCLUSIVE' } elseif ($unsupported) { 'PASS-WITH-GAPS' } else { 'PASS' }
 
-$resultsDir = Join-Path $here 'results'
+$resultsDir = if ($ResultsDir) { $ResultsDir } else { Join-Path $here 'results' }
 New-Item -ItemType Directory -Force $resultsDir | Out-Null
 $report = Join-Path $resultsDir "$stamp-$SandboxMode.md"
 $lines = @(
@@ -387,4 +394,10 @@ $lines = $lines | ForEach-Object {
     $line.Replace($env:USERNAME, '<user>')
 }
 Set-Content -Path $report -Value $lines -Encoding UTF8
+if ($JsonOut) {
+    [pscustomobject]@{ verdict = $verdict; codexVersion = $codexVersion; sandboxMode = $SandboxMode; layer2 = (-not $SkipModel)
+        failed = $failed; inconclusive = $inconclusive; unsupported = $unsupported; report = $report
+        results = @($results | ForEach-Object { [pscustomobject]@{ id = $_.Id; status = $_.Status } }) } |
+        ConvertTo-Json -Depth 4 | Set-Content -Path $JsonOut -Encoding UTF8
+}
 Write-Host "`nVerdict: $verdict  -> $report"

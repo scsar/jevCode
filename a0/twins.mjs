@@ -22,8 +22,9 @@ export function rejectedTwins({ root, runs, reviews, repo, task, beforeId = null
   for (const r of runs) {
     if (r.repo !== repo || (beforeId && r.id >= beforeId)) continue;
     const review = reviews.get(r.id);
-    if (review?.decision !== 'rejected' || RERUNNABLE_CAUSES.has(review.cause)) continue;
-    if (normalizeTask(taskText(root, r)) === want) twins.push({ id: r.id, cause: review.cause, reason: review.reason || '' });
+    // Automatic rejections (quota fallback, verification retry) are not a person's verdict on the task.
+    if (review?.decision !== 'rejected' || review.source === 'auto' || RERUNNABLE_CAUSES.has(review.cause)) continue;
+    if (normalizeTask(r.baseTask ?? taskText(root, r)) === want) twins.push({ id: r.id, cause: review.cause, reason: review.reason || '' });
   }
   return twins;
 }

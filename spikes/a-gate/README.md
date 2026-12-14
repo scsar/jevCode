@@ -19,6 +19,8 @@
 powershell -ExecutionPolicy Bypass -File .\run-gate.ps1                         # unelevated, 모델 포함
 powershell -ExecutionPolicy Bypass -File .\run-gate.ps1 -SkipModel              # 결정적 검사만, Codex 사용량 없음
 powershell -ExecutionPolicy Bypass -File .\run-gate.ps1 -SandboxMode elevated   # elevated 설치 후
+# jevcode run이 새 Codex 버전에서 자동으로 부르는 형태 (a0/gate.mjs)
+powershell -ExecutionPolicy Bypass -File .\run-gate.ps1 -SkipModel -Codex <codex.exe> -ResultsDir <dir> -JsonOut <file>
 ```
 
 ## 검사 항목

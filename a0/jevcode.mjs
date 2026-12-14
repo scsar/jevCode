@@ -1,16 +1,17 @@
 #!/usr/bin/env node
-// JevCode A0 minimal wrapper (design v0.5, section 12.A0).
+// JevCode wrapper (design v0.6; started as the A0 wrapper of design v0.5, section 12.A0).
 //
 // Runs Codex under the A-gate-verified isolation (JobLauncher + hermetic `codex exec` +
 // jevcode-run permission profile), records snapshot delta, commands, denials, token usage
-// and runtime-run verification as one JSON line per run, then asks the shadow decision
-// providers (decisions.mjs) about the run. No dependencies, Windows only.
+// and runtime-run verification as one JSON line per run. A failed verification is undone and
+// retried once with the failure handed over; then a second model reviews the result against
+// the review points (review.mjs). No dependencies, Windows only.
 //
 //   jevcode init --verify "npm test" [--verify ...] [--timeout-min 30]
 //   jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n]
-//               [--prompt-file f] [--no-fallback] [--allow-pending] [--allow-rejected] "task"
-//   jevcode log [n] | show <id> | stats | eval
-//   jevcode review <id> accept|reject [--cause <cause>] [--explainable yes|no] [reason]
+//               [--prompt-file f] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"
+//   jevcode log [n] | show <id> | stats
+//   jevcode review <id> accept|reject [--cause <cause>] [reason]
 //   jevcode ui                      (local review screen, see ui.mjs)
 //   jevcode init ... --unity        (after each run: host-side Unity recompile + console check)
 //   jevcode check-unity             (run that Unity check once, now)
@@ -23,7 +24,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CAUSES, FIELDS_SENT, buildState, evaluate, formatDecision, providers, runShadow } from './decisions.mjs';
+import { CAUSES, FIELDS_SENT, buildState, formatDecision, providers, runShadow } from './decisions.mjs';
+import { ensureGate } from './gate.mjs';
+import { chooseReviewer, handoffText, readReview, reviewRun } from './review.mjs';
 import { splitTask } from './taskfile.mjs';
 import { restoreToTree, snapshotTree } from './tree.mjs';
 import { runEnv } from './env.mjs';
@@ -194,13 +197,32 @@ function codexExe() {
   return (r.stdout || '').split(/\r?\n/).find((l) => l.toLowerCase().endsWith('.exe')) || null;
 }
 
-// The sandbox was verified by A-gate on this version (spikes/a-gate/README.md). Another version may
-// behave differently without any error, so it is recorded per run and warned about.
-const VERIFIED_CODEX = '0.155.1';
 function codexVersion(codex) {
   if (!codex) return null;
   const r = spawnSync(codex, ['--version'], { encoding: 'utf8', timeout: 20000 });
   return ((r.stdout || '').match(/(\d+\.\d+\.\d+[\w.-]*)/) || [])[1] || null;
+}
+
+// A Codex update can change the sandbox silently: the first run on each version runs A-gate layer 1
+// (no model, no quota) and stops if the sandbox no longer holds. Passing versions are cached.
+function checkSandboxGate(codex, version) {
+  if (!version) die('Codex CLI 버전을 읽지 못해 샌드박스를 확인할 수 없습니다. `codex --version`을 확인하세요.');
+  const script = path.join(HERE, '..', 'spikes', 'a-gate', 'run-gate.ps1');
+  const gate = ensureGate({
+    dir: path.join(HOME, 'a-gate'), version, sandboxMode: SANDBOX_MODE,
+    runGate: (jsonOut, resultsDir) => {
+      console.log(`  Codex CLI ${version}: 이 버전으로 첫 run이라 A-gate 1계층(모델 호출 없음)을 돌립니다...`);
+      const r = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-SandboxMode', SANDBOX_MODE,
+        '-SkipModel', '-Codex', codex, '-ResultsDir', resultsDir, '-JsonOut', jsonOut], { stdio: 'inherit', timeout: 10 * 60000 });
+      if (r.error || r.status !== 0) console.log(`  ! A-gate 스크립트: ${r.error?.message || `exit ${r.status ?? r.signal}`}`);
+    },
+  });
+  if (gate.ok) {
+    if (!gate.cached) console.log(`  A-gate 통과 (${gate.result.verdict}), 이 버전은 다시 돌리지 않습니다.`);
+    return;
+  }
+  die(`Codex CLI ${version}에서 A-gate가 통과하지 못했습니다 (${gate.result?.verdict || '결과 없음'}). 샌드박스를 믿을 수 없어 run을 시작하지 않습니다.\n` +
+    `  보고서: ${gate.result?.report || '(없음: 스크립트가 결과를 남기지 못함)'}\n  일시적인 실패였다면 다시 run하면 A-gate를 다시 돌립니다.`);
 }
 
 // jevcode-run (design 5.2): TOML literal strings keep backslashes; read denies need elevated.
@@ -507,7 +529,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Local agent servers the sandbox does NOT isolate: commands inside it can still reach 127.0.0.1
 // ports (found 2026-09-22 with MCP for Unity on 8080). Warn only; the user decides.
-const WATCHED_LOCAL_PORTS = [{ port: 8080, label: 'MCP for Unity' }];
+const WATCHED_LOCAL_PORTS = [{ port: 8080, label: 'MCP for Unity' }, { port: 11434, label: 'Ollama' }];
 
 function portOpen(port) {
   return new Promise((resolve) => {
@@ -630,13 +652,13 @@ function chooseAgent(opts, codex) {
 async function cmdRun(argv) {
   const { opts, rest } = parseArgs(argv, {
     tag: 'value', model: 'value', 'claude-model': 'value', agent: 'value', 'timeout-min': 'value', 'prompt-file': 'value',
-    'allow-pending': 'bool', 'allow-rejected': 'bool', 'no-fallback': 'bool',
+    'allow-pending': 'bool', 'allow-rejected': 'bool', 'no-fallback': 'bool', 'no-retry': 'bool',
   });
   // A task file may carry the reviewer's checklist after a '리뷰 포인트' heading; the agent never sees it.
   const fromFile = opts['prompt-file'] ? splitTask(fs.readFileSync(opts['prompt-file'], 'utf8')) : null;
   const task = fromFile ? fromFile.task : rest.join(' ');
   const reviewPoints = fromFile ? fromFile.reviewPoints : [];
-  if (!task.trim()) die('usage: jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n] [--prompt-file f] [--no-fallback] [--allow-pending] [--allow-rejected] "task"');
+  if (!task.trim()) die('usage: jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n] [--prompt-file f] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"');
 
   const repo = repoRoot();
   const cfg = readConfig()[repoKey(repo)] || { verify: [], timeoutMin: 30 };
@@ -646,7 +668,7 @@ async function cmdRun(argv) {
   const codex = codexExe(); // also runs verification (codex sandbox), which needs no Codex quota
   const codexVer = codexVersion(codex);
   if (!codex) console.log('  ! Codex CLI 없음: 검증 명령을 격리 없이 돌리지 않으므로 검증은 unknown으로 기록됩니다.');
-  else if (codexVer !== VERIFIED_CODEX) console.log(`  ! Codex CLI ${codexVer || '버전 알 수 없음'}: A-gate 검증 버전(${VERIFIED_CODEX})과 다릅니다. 샌드박스 동작이 바뀌었을 수 있으니 A-gate를 다시 확인하세요.`);
+  else checkSandboxGate(codex, codexVer);
   // A task identical to one rejected for the agent's work (an old command pasted again) stops here
   // unless --allow-rejected; operational rejections (quota, timeout, ...) are meant to be rerun as-is.
   const twins = rejectedTwins({ root: ROOT, runs: readJsonl(RUNS), reviews: new Map(readJsonl(REVIEWS).map((v) => [v.id, v])), repo, task });
@@ -667,19 +689,28 @@ async function cmdRun(argv) {
   const release = acquireLock(repo, 'run');
   try {
     let fallbackFrom = null;
+    let retryOf = null;
+    let runTask = task;
     for (;;) {
-      const out = await executeRun({ agent, why, fallbackFrom, opts, task, reviewPoints, repo, cfg, timeoutMs, codex, codexVer });
-      if (!out.fallback) break;
-      ({ agent, why, fallbackFrom } = { agent: 'claude', why: `Codex가 run 도중 한도 도달 (${out.id})`, fallbackFrom: out.id });
+      const out = await executeRun({ agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, opts, task: runTask, reviewPoints, repo, cfg, timeoutMs, codex, codexVer });
+      if (out.fallback) {
+        ({ agent, why, fallbackFrom } = { agent: 'claude', why: `Codex가 run 도중 한도 도달 (${out.id})`, fallbackFrom: out.id });
+      } else if (out.handoff) {
+        // One retry per command: the retried run has retryOf set, so it never retries again.
+        ({ why, retryOf, runTask } = { why: `검증 실패로 재시도 (${out.id})`, retryOf: out.id, runTask: task + out.handoff });
+      } else {
+        break;
+      }
     }
   } finally {
     release();
   }
 }
 
-// One agent run: snapshot, execute, record, verify, shadow. Returns { fallback: true } when Codex
-// stopped on its usage limit and the tree was restored so Claude can take the same task.
-async function executeRun({ agent, why, fallbackFrom, opts, task, reviewPoints = [], repo, cfg, timeoutMs, codex, codexVer }) {
+// One agent run: snapshot, execute, record, verify, AI review. Returns { fallback: true } when Codex
+// stopped on its usage limit and the tree was restored so Claude can take the same task, and
+// { handoff } when verification failed and the tree was restored for one retry with that text.
+async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask = null, opts, task, reviewPoints = [], repo, cfg, timeoutMs, codex, codexVer }) {
   const id = newRunId();
   const runDir = path.join(ROOT, 'runs', id);
   const runTemp = path.join(TEMP_ROOT, id);
@@ -784,16 +815,34 @@ async function executeRun({ agent, why, fallbackFrom, opts, task, reviewPoints =
     }
     const verifyMs = Date.now() - tVerify;
 
+    // Failed verification: undo the attempt and retry once with the failure handed over, only for
+    // a run that completed (not timed out, failed, cancelled or stopped on its limit) and is not
+    // already the retry. A run that
+    // changed nothing is not retried: the failure was already there (environment, earlier state)
+    // or the agent stopped to ask, and a second run would fail the same way.
+    let autoRetry = null;
+    if (verificationStatus === 'failed' && executionOutcome === 'completed' && !retryOf && !limit && !opts['no-retry']) {
+      if (startTree === endTree) {
+        console.log('  ! 검증 실패지만 변경이 없어 재시도하지 않습니다(실패가 run 전부터 있었거나 실행기가 멈춰 질문함).');
+      } else {
+        autoRetry = restoreToTree(repo, runDir, startTree);
+        if (!autoRetry) console.log('  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않아 재시도하지 않습니다. 리뷰 화면에서 처리하세요.');
+      }
+    }
+
     const lastMessage = fs.existsSync(lastMessageFile) ? fs.readFileSync(lastMessageFile, 'utf8') : ev.messages.at(-1) || '';
     const record = {
       id, repo, tag: opts.tag || null, task: task.slice(0, 2000),
+      // The retry's prompt carries the handoff; the duplicate-command check compares the original.
+      ...(baseTask ? { baseTask } : {}),
       ...(reviewPoints.length ? { reviewPoints } : {}),
       // Names only, never values: what the agent and verification could see.
       envPassed: Object.keys(env).sort(),
       agent, isolation: agent === 'claude' ? CLAUDE_ISOLATION : `codex os sandbox (${SANDBOX_MODE})`,
-      codexVersion: codexVer, sandboxVerified: codexVer === VERIFIED_CODEX,
+      codexVersion: codexVer, sandboxVerified: !!codexVer,
       model: (agent === 'claude' ? opts['claude-model'] || process.env.JEVCODE_CLAUDE_MODEL : opts.model) || null,
       ...(fallbackFrom ? { fallbackFrom } : {}),
+      ...(retryOf ? { retryOf } : {}),
       startedAt: new Date(t0).toISOString(),
       executionOutcome, verificationStatus, policyStatus, acceptanceStatus: 'needs_review',
       durations: { execMs, verifyMs, totalMs: Date.now() - t0, overheadMs: Date.now() - t0 - execMs - verifyMs },
@@ -804,6 +853,7 @@ async function executeRun({ agent, why, fallbackFrom, opts, task, reviewPoints =
       ...(limit ? { usageLimitUntil: limit.until } : {}),
       ...(ev.rateLimitWarnings ? { rateLimitWarnings: ev.rateLimitWarnings } : {}),
       ...(autoFallback ? { autoFallback: 'claude' } : {}),
+      ...(autoRetry ? { autoRetry: true } : {}),
       verification: verification.map(({ tail, ...v }) => v), verifiedTreeChanged,
       launcher: state && { terminatedBy: state.terminatedBy, activeProcesses: state.activeProcesses, mainExitCode: state.mainExitCode },
       lastMessage: lastMessage.slice(0, 4000),
@@ -820,30 +870,92 @@ async function executeRun({ agent, why, fallbackFrom, opts, task, reviewPoints =
       // Operational stop, not a judgement of the agent's work: recorded as an automatic rejection
       // (source: 'auto') with the automatic revert, so the pending-run check lets the fallback start.
       const at = new Date().toISOString();
-      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'quota_or_rate_limit', explainable: true,
-        reason: 'Codex 사용 한도로 중단. 변경을 자동으로 되돌리고 같은 명령을 Claude로 다시 실행함', viewedMs: null, source: 'auto', at });
+      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'quota_or_rate_limit',
+        reason: 'Codex 사용 한도로 중단. 변경을 자동으로 되돌리고 같은 명령을 Claude로 다시 실행함', source: 'auto', at });
       appendJsonl(REVERTS, { runId: id, restored: autoFallback.restored, removed: autoFallback.removed,
         ...(autoFallback.backup ? { backup: autoFallback.backup } : {}), at, source: 'auto' });
       console.log(`\n  → 변경 ${autoFallback.restored.length + autoFallback.removed.length}개를 되돌렸습니다. 같은 명령을 Claude로 다시 실행합니다.\n`);
     }
+    if (autoRetry) {
+      const at = new Date().toISOString();
+      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'verification_failed',
+        reason: '검증 실패. 변경을 자동으로 되돌리고 실패 내용을 붙여 한 번 다시 실행함', source: 'auto', at });
+      appendJsonl(REVERTS, { runId: id, restored: autoRetry.restored, removed: autoRetry.removed,
+        ...(autoRetry.backup ? { backup: autoRetry.backup } : {}), at, source: 'auto' });
+      console.log(`\n  → 검증 실패: 변경 ${autoRetry.restored.length + autoRetry.removed.length}개를 되돌렸습니다. 실패 내용을 붙여 한 번 다시 실행합니다.\n`);
+    }
 
-    // Shadow decisions: recorded only. The bounded state is kept so providers added later
-    // (e.g. once a Jev key exists) can be backfilled with `jevcode decide`.
+    // Shadow decisions (opt-in, JEVCODE_SHADOW): recorded only. The bounded state is kept so
+    // providers can be backfilled later with `jevcode decide`.
     const shadowState = buildState(record, verification);
     fs.writeFileSync(path.join(runDir, 'state.txt'), shadowState);
     const shadow = await runShadow({ record, state: shadowState, decisionsFile: DECISIONS });
-    // Blind review: the user's review is the ground truth for evaluating providers, so answers stay
-    // hidden until the run is reviewed (design 10.2). Errors are shown because they need fixing.
-    const failed = shadow.filter((d) => d.error);
-    console.log(` shadow: ${shadow.length - failed.length}/${shadow.length} recorded (hidden until reviewed)${failed.length ? `  ! ${failed.map(formatDecision).join(' | ')}` : ''}`);
-    if (failed.some((d) => /HTTP 401/.test(d.error))) {
+    if (shadow.length) console.log(` shadow: ${shadow.map(formatDecision).join(' | ')}`);
+    if (shadow.some((d) => /HTTP 401/.test(d.error || ''))) {
       console.log('   ! jev 인증 실패: TYPESAFE_API_KEY를 확인하세요. 키를 바꿨다면 새 터미널에서 실행해야 적용됩니다.'
         + ` 이 run은 나중에 jevcode decide ${id} --provider jev로 채울 수 있습니다.`);
     }
-    return { id, fallback: !!autoFallback };
+
+    if (autoFallback || autoRetry) return { id, fallback: !!autoFallback, ...(autoRetry ? { handoff: handoffText(verification) } : {}) };
+    if (executionOutcome !== 'cancelled' && executionOutcome !== 'unknown') {
+      // The run is already recorded; a reviewer problem must not turn it into a crash.
+      try { await aiReview({ agent, record, runDir, repo, runTemp, codex }); } catch (e) { console.log(` ! ai review 실패: ${String(e.message || e).slice(0, 300)}`); }
+    }
+    return { id, fallback: false };
   } finally {
     fs.rmSync(runTemp, { recursive: true, force: true });
   }
+}
+
+// Second-model review of the finished run (review.mjs). Advice only; failures leave every point 'unknown'.
+async function aiReview({ agent, record, runDir, repo, runTemp, codex }) {
+  const claude = claudeExe();
+  const usable = (name) => (name === 'claude' ? !!claude && !quotaActive('claude')
+    : name === 'codex' ? !!codex && !quotaActive('codex')
+      : name === 'local' ? !!process.env.JEVCODE_LOCAL_MODEL : false);
+  const setting = (process.env.JEVCODE_REVIEWER || 'auto').toLowerCase();
+  if (!['auto', 'claude', 'codex', 'local', 'off'].includes(setting)) {
+    console.log(` ! JEVCODE_REVIEWER=${setting}는 알 수 없는 값입니다 (auto|claude|codex|local|off). AI 리뷰를 건너뜁니다.`);
+    return null;
+  }
+  const reviewer = chooseReviewer(agent, setting, usable);
+  if (!reviewer) {
+    if (setting !== 'off') console.log(' ai review: 쓸 수 있는 리뷰어가 없어 건너뜁니다 (실행 파일 없음 또는 한도).');
+    return null;
+  }
+  console.log(` ai review (${reviewer})...`);
+  const reviewState = path.join(runDir, 'review-state');
+  fs.mkdirSync(reviewState, { recursive: true });
+  const env = runEnv(process.env, { TEMP: runTemp, TMP: runTemp, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' });
+  const verification = record.verification.map((v, i) => ({ ...v, tail: readVerifyTail(runDir, i) }));
+  let result;
+  try {
+    result = await reviewRun({
+      reviewer, runDir, record, verification, exes: { claude, codex },
+      model: process.env.JEVCODE_REVIEWER_MODEL || null,
+      hermetic: ['-c', `windows.sandbox=${SANDBOX_MODE}`, ...HERMETIC, '-c', skillsOffArg(), '-c', `sqlite_home=${reviewState}`, '-c', `log_dir=${reviewState}`],
+      launch: (command, files) => launch({ ...files, timeoutMs: 10 * 60000, command, env, cwd: repo }),
+    });
+  } finally {
+    fs.rmSync(reviewState, { recursive: true, force: true });
+  }
+  printReview(result);
+  return result;
+}
+
+function readVerifyTail(runDir, i) {
+  return [`verify-${i}.out.txt`, `verify-${i}.err.txt`].map((f) => path.join(runDir, f))
+    .flatMap((f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split(/\r?\n/) : []))
+    .filter(Boolean).slice(-30).join('\n');
+}
+
+const REVIEW_MARK = { pass: '✓', fail: '✗', unknown: '?' };
+function printReview(rv) {
+  if (!rv) return;
+  const n = (s) => rv.points.filter((p) => p.status === s).length;
+  console.log(` ai review [${rv.reviewer}${rv.model ? ` ${rv.model}` : ''}]: 통과 ${n('pass')} · 실패 ${n('fail')} · 확인 불가 ${n('unknown')}${rv.error ? `  ! ${rv.error}` : ''}`);
+  for (const p of rv.points.filter((x) => x.status !== 'pass')) console.log(`   ${REVIEW_MARK[p.status]} ${p.text.slice(0, 80)}\n     ${p.evidence.slice(0, 200)}`);
+  if (rv.summary) console.log(`   요약: ${rv.summary.slice(0, 300)}`);
 }
 
 function printRun(r, verificationWithTail) {
@@ -897,24 +1009,21 @@ function cmdShow(argv) {
   console.log(`\n task: ${r.task.split('\n')[0].slice(0, 200)}`);
   for (const c of r.commands) console.log(`   $ ${c.command.slice(0, 140)} -> exit ${c.exit}`);
   for (const q of r.quotaSignalCandidates || []) console.log(`   ? ${q}`);
-  const decisions = readJsonl(DECISIONS).filter((x) => x.runId === r.id);
-  if (r.review) for (const d of decisions) console.log(`   ~ ${formatDecision(d)}`);
-  else if (decisions.length) console.log(`   ~ shadow: ${decisions.length} recorded (hidden until reviewed)`);
+  for (const d of readJsonl(DECISIONS).filter((x) => x.runId === r.id)) console.log(`   ~ ${formatDecision(d)}`);
+  printReview(readReview(path.join(ROOT, 'runs', r.id)));
   if (r.review) console.log(` reviewed: ${r.review.decision}${r.review.cause ? ` (cause: ${r.review.cause})` : ''}${r.review.reason ? ` - ${r.review.reason}` : ''}`);
   const raw = path.join(ROOT, 'runs', r.id);
   console.log(`\n artifacts: ${raw}`);
 }
 
 function cmdReview(argv) {
-  const { opts, rest } = parseArgs(argv, { cause: 'value', explainable: 'value' });
+  const { opts, rest } = parseArgs(argv, { cause: 'value' });
   const [id, decision, ...reason] = rest;
-  if (!['accept', 'reject'].includes(decision)) die(`usage: jevcode review <id> accept|reject [--cause <${CAUSES.join('|')}>] [--explainable yes|no] [reason]`);
+  if (!['accept', 'reject'].includes(decision)) die(`usage: jevcode review <id> accept|reject [--cause <${CAUSES.join('|')}>] [reason]`);
   if (opts.cause && !CAUSES.includes(opts.cause)) die(`unknown cause ${opts.cause}; one of ${CAUSES.join(', ')}`);
-  if (opts.explainable && !['yes', 'no'].includes(opts.explainable)) die('--explainable takes yes or no');
   const r = findRun(id);
   appendJsonl(REVIEWS, {
     id: r.id, decision: decision === 'accept' ? 'accepted' : 'rejected', cause: opts.cause || null,
-    explainable: opts.explainable ? opts.explainable === 'yes' : null,
     reason: reason.join(' ') || null, source: 'cli', at: new Date().toISOString(),
   });
   console.log(`${r.id}: ${decision}ed`);
@@ -925,7 +1034,7 @@ async function cmdDecide(argv) {
   const runs = readJsonl(RUNS);
   const targets = rest[0] === '--all' ? runs : [findRun(rest[0] || die('usage: jevcode decide <id>|--all [--provider rules|jev]'))];
   const active = providers(opts.provider);
-  if (!active.length) die(opts.provider === 'jev' ? 'set TYPESAFE_API_KEY to use the jev provider' : `no provider ${opts.provider}`);
+  if (!active.length) die(opts.provider === 'jev' ? 'set TYPESAFE_API_KEY to use the jev provider' : opts.provider ? `no provider ${opts.provider}` : 'name one with --provider rules|jev, or set JEVCODE_SHADOW');
   if (active.some((p) => p.name !== 'rules')) console.log(`sending to TypeSafe per run: ${FIELDS_SENT.join('; ')}`);
   for (const r of targets) {
     const file = path.join(ROOT, 'runs', r.id, 'state.txt');
@@ -933,20 +1042,6 @@ async function cmdDecide(argv) {
     const out = await runShadow({ record: r, state: fs.readFileSync(file, 'utf8'), decisionsFile: DECISIONS, only: opts.provider });
     console.log(`${r.id}: ${out.map(formatDecision).join('  |  ')}`);
   }
-}
-
-function cmdEval() {
-  const report = evaluate(readJsonl(RUNS), [...new Map(readJsonl(REVIEWS).map((v) => [v.id, v])).values()], readJsonl(DECISIONS));
-  const pct = (x) => (x == null ? '-' : `${Math.round(x * 100)}%`);
-  for (const [name, r] of Object.entries(report)) {
-    console.log(`${name}: reviewed runs ${r.reviewed}`);
-    console.log(`  completion  brier ${r.brier == null ? '-' : r.brier.toFixed(3)} (lower is better), accuracy@0.5 ${pct(r.accuracy)}`);
-    console.log(`  priority    ${Object.entries(r.byPriority).sort().map(([lvl, v]) => `L${lvl}: ${v.rejected}/${v.n} rejected`).join(', ') || '-'}`);
-    console.log(`  care (참고) ${Object.entries(r.careByPriority || {}).sort().map(([lvl, v]) => `L${lvl}: ${v.needCare}/${v.n} needed care`).join(', ') || '-'}`);
-    console.log(`  cause       agreement ${pct(r.causeAgreement)} on ${r.causeLabeled} labeled`);
-  }
-  if (!Object.keys(report).length) console.log('no decisions yet');
-  console.log('\nSmall samples: treat as direction only (design 10.2).');
 }
 
 function cmdBypass(argv) {
@@ -981,12 +1076,12 @@ function cmdStats() {
 const [command, ...argv] = process.argv.slice(2);
 const commands = {
   init: cmdInit, run: cmdRun, log: cmdLog, show: cmdShow, review: cmdReview, bypass: cmdBypass,
-  stats: cmdStats, decide: cmdDecide, eval: cmdEval,
+  stats: cmdStats, decide: cmdDecide,
   ui: async () => (await import('./ui.mjs')).start(),
   'check-unity': cmdCheckUnity,
 };
 if (!commands[command]) {
-  console.log('usage: jevcode init|run|log|show|review|decide|eval|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
+  console.log('usage: jevcode init|run|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
   process.exit(command ? 1 : 0);
 }
 await commands[command](argv);

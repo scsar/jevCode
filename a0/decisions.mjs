@@ -1,9 +1,8 @@
-// Shadow decision providers (design v0.5, section 10).
+// Shadow decision providers (design v0.5, section 10; opt-in since v0.6).
 //
-// The goal is to validate the *method* - a fast typed-decision model judging coding-agent runs -
-// independently of any one API. Every provider answers the same versioned question set about the
-// same bounded run state, answers are only recorded (they never change a run), and `eval` compares
-// providers against the user's own reviews. `rules` is the baseline a model has to beat.
+// Every provider answers the same versioned question set about the same bounded run state, and
+// answers are only recorded (they never change a run). The A0 evaluation that compared them with
+// the user's reviews has ended (design v0.6); shadow runs only when JEVCODE_SHADOW is set.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -123,10 +122,14 @@ const jev = {
   },
 };
 
+// `only` (jevcode decide --provider) picks one explicitly; otherwise JEVCODE_SHADOW lists the
+// providers to ask after each run (e.g. "rules,jev"), and none are asked when it is unset.
 export function providers(only) {
   const all = [rules];
   if (process.env.TYPESAFE_API_KEY) all.push(jev);
-  return only ? all.filter((p) => p.name === only) : all;
+  if (only) return all.filter((p) => p.name === only);
+  const wanted = (process.env.JEVCODE_SHADOW || '').split(',').map((s) => s.trim()).filter(Boolean);
+  return all.filter((p) => wanted.includes(p.name));
 }
 
 // Never throws: a provider failure is recorded as data, and the run is unaffected.
@@ -154,70 +157,4 @@ export function formatDecision(d) {
   const a = d.answers;
   const pct = (x) => (typeof x === 'number' ? `${Math.round(x * 100)}%` : '-');
   return `${d.provider}: priority=${a.review_priority?.value ?? '-'} completion=${pct(a.completion?.value)} cause=${a.failure_cause?.value ?? '-'}${d.provider === 'rules' ? '' : ` (${d.latencyMs}ms)`}`;
-}
-
-// Exploratory label (not part of the pre-registered E1–E4): did a run need a careful look?
-// Derived only from behaviour already recorded, so it costs the user no extra input.
-//   rejected | explainable === false | review took >= 2x the median (needs >= 3 timed reviews)
-//   | one of the next 3 runs in the same repo is tagged retry/fix and touches the same files
-export function needCareSignals(runs, reviewById) {
-  const times = [...reviewById.values()].map((r) => r.viewedMs).filter((ms) => typeof ms === 'number').sort((a, b) => a - b);
-  const median = times.length >= 3 ? times[Math.floor(times.length / 2)] : null;
-  const ordered = [...runs].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-  const result = new Map();
-  ordered.forEach((run, i) => {
-    const review = reviewById.get(run.id);
-    if (!review) return;
-    const files = new Set(run.delta.map((d) => d.path));
-    const followUp = ordered.slice(i + 1).filter((r) => r.repo === run.repo).slice(0, 3)
-      .some((r) => ['retry', 'fix'].includes(r.tag) && r.delta.some((d) => files.has(d.path)));
-    const reasons = [];
-    if (review.decision === 'rejected') reasons.push('rejected');
-    if (review.explainable === false) reasons.push('not-explainable');
-    if (median !== null && typeof review.viewedMs === 'number' && review.viewedMs >= 2 * median) reasons.push('long-review');
-    if (followUp) reasons.push('follow-up-fix');
-    result.set(run.id, reasons);
-  });
-  return result;
-}
-
-// Compares each provider's latest answers with the user's reviews (accepted=1, rejected=0).
-export function evaluate(runs, reviews, decisions) {
-  const reviewById = new Map(reviews.map((r) => [r.id, r]));
-  const care = needCareSignals(runs, reviewById);
-  const latest = new Map();
-  for (const d of decisions) {
-    if (d.questionsVersion !== QUESTIONS_VERSION || d.error) continue;
-    latest.set(`${d.provider}|${d.runId}`, d);
-  }
-  const report = {};
-  for (const name of new Set(decisions.map((d) => d.provider))) {
-    const rows = runs
-      .map((r) => ({ run: r, review: reviewById.get(r.id), d: latest.get(`${name}|${r.id}`) }))
-      // Automatic reviews (e.g. a quota stop) are operational records, not the user's judgement.
-      .filter((x) => x.review && x.review.source !== 'auto' && x.d);
-    const y = (x) => (x.review.decision === 'accepted' ? 1 : 0);
-    const withP = rows.filter((x) => typeof x.d.answers.completion?.value === 'number');
-    const brier = withP.length ? withP.reduce((s, x) => s + (x.d.answers.completion.value - y(x)) ** 2, 0) / withP.length : null;
-    const accuracy = withP.length ? withP.filter((x) => (x.d.answers.completion.value >= 0.5 ? 1 : 0) === y(x)).length / withP.length : null;
-    const byPriority = {};
-    for (const x of rows) {
-      const level = Math.round(x.d.answers.review_priority?.value ?? -1);
-      byPriority[level] ||= { n: 0, rejected: 0 };
-      byPriority[level].n++;
-      byPriority[level].rejected += 1 - y(x);
-    }
-    const labeled = rows.filter((x) => x.review.cause);
-    const causeAgreement = labeled.length ? labeled.filter((x) => x.d.answers.failure_cause?.value === x.review.cause).length / labeled.length : null;
-    // Exploratory: share of runs that needed care, per predicted priority level.
-    const careByPriority = {};
-    for (const x of rows) {
-      const level = Math.round(x.d.answers.review_priority?.value ?? -1);
-      careByPriority[level] ||= { n: 0, needCare: 0 };
-      careByPriority[level].n++;
-      careByPriority[level].needCare += care.get(x.run.id)?.length ? 1 : 0;
-    }
-    report[name] = { reviewed: rows.length, brier, accuracy, byPriority, careByPriority, causeLabeled: labeled.length, causeAgreement };
-  }
-  return report;
 }
