@@ -91,10 +91,44 @@ test('restore with nothing to undo makes no backup', () => {
 });
 
 test('review points are split off a task file', () => {
-  assert.deepEqual(splitTask('본문\n\n## 리뷰 포인트\n- 하나\n  이어짐\n- 둘\n'), { task: '본문\n', reviewPoints: ['하나 이어짐', '둘'] });
-  assert.deepEqual(splitTask('본문\n리뷰 포인트: 한 줄\n'), { task: '본문\n', reviewPoints: ['한 줄'] });
+  const none = { checks: [], protected: [] };
+  assert.deepEqual(splitTask('본문\n\n## 리뷰 포인트\n- 하나\n  이어짐\n- 둘\n'), { task: '본문\n', reviewPoints: ['하나 이어짐', '둘'], ...none });
+  assert.deepEqual(splitTask('본문\n리뷰 포인트: 한 줄\n'), { task: '본문\n', reviewPoints: ['한 줄'], ...none });
   const plain = '이 줄은 리뷰 포인트를 언급만 한다\n';
-  assert.deepEqual(splitTask(plain), { task: plain, reviewPoints: [] });
+  assert.deepEqual(splitTask(plain), { task: plain, reviewPoints: [], ...none });
+});
+
+test('acceptance checks and protected paths are split off in any order, never into the task', () => {
+  const text = '본문 첫 줄\n본문 둘째 줄\n\n## 보호 경로\n- `checks/extra.mjs`\n- tests/\n\n**합격 검사**\n- `node checks/extra.mjs`\n- node --test\n\n## 리뷰 포인트\n- [Play] 눈으로 확인\n';
+  assert.deepEqual(splitTask(text), {
+    task: '본문 첫 줄\n본문 둘째 줄\n',
+    reviewPoints: ['[Play] 눈으로 확인'],
+    checks: ['node checks/extra.mjs', 'node --test'],
+    protected: ['checks/extra.mjs', 'tests/'],
+  });
+  assert.deepEqual(splitTask('본문\r\n## 합격 검사\r\n- `npm test`\r\n').checks, ['npm test'], 'CRLF');
+  // Prose that merely starts with a keyword is body text, and only bullets become commands or rules.
+  const prose = '본문\n보호 경로 변경 금지\n합격 검사: 있음\n';
+  assert.deepEqual(splitTask(prose), { task: prose, reviewPoints: [], checks: [], protected: [] });
+  assert.deepEqual(splitTask('본문\n\n## 합격 검사\n다음 설명\n- `npm test`\n').checks, ['npm test']);
+});
+
+test('protected paths match files and folders, ignoring case and separators', async () => {
+  const { protectedHits } = await import('../taskfile.mjs');
+  const changed = ['src/a.js', 'checks/extra.mjs', 'Tests/unit/b.test.js', 'tests2/c.js', 'checksum.txt'];
+  assert.deepEqual(protectedHits(changed, ['checks\\extra.mjs', 'tests/']), ['checks/extra.mjs', 'Tests/unit/b.test.js']);
+  assert.deepEqual(protectedHits(changed, ['./src/a.js']), ['src/a.js']);
+  assert.deepEqual(protectedHits(changed, ['checks']), ['checks/extra.mjs'], 'a folder rule without a slash still covers the folder');
+  const { badProtectedRule } = await import('../taskfile.mjs');
+  assert.deepEqual(['../x', 'C:/x', '/x', './', '', 'a/../b', 'ok/', 'src\\a.js'].map(badProtectedRule), [true, true, true, true, true, true, false, false]);
+  assert.deepEqual(protectedHits(changed, []), []);
+  // A rename away from a protected file shows the old path only with --no-renames, as executeRun asks git.
+  const repo = repoWith({ 'checks/extra.mjs': 'x\n', 'a.txt': 'a\n' });
+  const start = snapshotTree(repo, tmp('rd'));
+  fs.renameSync(path.join(repo, 'checks/extra.mjs'), path.join(repo, 'moved.mjs'));
+  const end = snapshotTree(repo, tmp('rd'));
+  const names = git(repo, 'diff', '--name-only', '--no-renames', start, end).split('\n');
+  assert.deepEqual(protectedHits(names, ['checks/extra.mjs']), ['checks/extra.mjs']);
 });
 
 test('review screen API shows the AI review and shadow answers before any review', async () => {

@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 import { CAUSES, FIELDS_SENT, buildState, formatDecision, providers, runShadow } from './decisions.mjs';
 import { ensureGate } from './gate.mjs';
 import { chooseReviewer, handoffText, readReview, reviewRun } from './review.mjs';
-import { splitTask } from './taskfile.mjs';
+import { badProtectedRule, protectedHits, splitTask } from './taskfile.mjs';
 import { restoreToTree, snapshotTree } from './tree.mjs';
 import { runEnv } from './env.mjs';
 import { rejectedTwins } from './twins.mjs';
@@ -658,11 +658,20 @@ async function cmdRun(argv) {
   const fromFile = opts['prompt-file'] ? splitTask(fs.readFileSync(opts['prompt-file'], 'utf8')) : null;
   const task = fromFile ? fromFile.task : rest.join(' ');
   const reviewPoints = fromFile ? fromFile.reviewPoints : [];
+  const checks = fromFile ? fromFile.checks : [];
+  const protectedPaths = fromFile ? fromFile.protected : [];
   if (!task.trim()) die('usage: jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n] [--prompt-file f] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"');
 
   const repo = repoRoot();
   const cfg = readConfig()[repoKey(repo)] || { verify: [], timeoutMin: 30 };
   const timeoutMs = +(opts['timeout-min'] || cfg.timeoutMin) * 60000;
+
+  // Protecting a path that does not exist yet would let the agent create it unchecked (v0.7 D5).
+  const bad = protectedPaths.filter(badProtectedRule);
+  if (bad.length) die(`보호 경로는 저장소 안의 상대 경로여야 합니다: ${bad.join(', ')}`);
+  const tracked = (p) => { try { return git(repo, ['ls-files', '--', p.replace(/\/+$/, '')], { GIT_LITERAL_PATHSPECS: '1' }); } catch { return ''; } };
+  const untracked = protectedPaths.filter((p) => !tracked(p));
+  if (untracked.length) die(`보호 경로가 git에 추적되지 않습니다: ${untracked.join(', ')}\n  합격 검사 파일을 먼저 커밋한 뒤 run하세요.`);
 
   ensureLauncher();
   const codex = codexExe(); // also runs verification (codex sandbox), which needs no Codex quota
@@ -692,7 +701,7 @@ async function cmdRun(argv) {
     let retryOf = null;
     let runTask = task;
     for (;;) {
-      const out = await executeRun({ agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, opts, task: runTask, reviewPoints, repo, cfg, timeoutMs, codex, codexVer });
+      const out = await executeRun({ agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, opts, task: runTask, reviewPoints, checks, protectedPaths, repo, cfg, timeoutMs, codex, codexVer });
       if (out.fallback) {
         ({ agent, why, fallbackFrom } = { agent: 'claude', why: `Codex가 run 도중 한도 도달 (${out.id})`, fallbackFrom: out.id });
       } else if (out.handoff) {
@@ -710,7 +719,7 @@ async function cmdRun(argv) {
 // One agent run: snapshot, execute, record, verify, AI review. Returns { fallback: true } when Codex
 // stopped on its usage limit and the tree was restored so Claude can take the same task, and
 // { handoff } when verification failed and the tree was restored for one retry with that text.
-async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask = null, opts, task, reviewPoints = [], repo, cfg, timeoutMs, codex, codexVer }) {
+async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask = null, opts, task, reviewPoints = [], checks = [], protectedPaths = [], repo, cfg, timeoutMs, codex, codexVer }) {
   const id = newRunId();
   const runDir = path.join(ROOT, 'runs', id);
   const runTemp = path.join(TEMP_ROOT, id);
@@ -736,6 +745,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     const tail = task.trim().slice(-50).replace(/\s+/g, ' ');
     console.log(`  task: ${task.length}자, ${task.split('\n').length}줄, 끝: "...${tail}"`);
     if (reviewPoints.length) console.log(`  리뷰 포인트: ${reviewPoints.length}개 (실행기에는 보내지 않음, 리뷰 화면에 표시)`);
+    if (checks.length || protectedPaths.length) console.log(`  합격 검사 ${checks.length}개, 보호 경로 ${protectedPaths.length}개 (실행기에는 보내지 않음)`);
     const localServers = await localServerWarnings();
     for (const w of localServers) console.log(`  ! ${w}`);
     let cancelled = false;
@@ -783,9 +793,25 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
       fs.writeFileSync(path.join(runDir, 'diff.patch'), patch.length > 2_000_000 ? `${patch.slice(0, 2_000_000)}\n[truncated]\n` : patch);
     }
 
+    // v0.7 D5: the acceptance checks are fixed before the run. An agent that touched them is rejected
+    // and reverted before anything else runs: passing checks it rewrote would prove nothing.
+    // --no-renames lists both sides of a rename, so moving a protected file away is caught too.
+    const touchedProtected = (from, to) => (from === to || !protectedPaths.length ? [] : protectedHits(
+      git(repo, ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', from, to]).split('\n').filter(Boolean), protectedPaths));
+    let protectedHit = touchedProtected(startTree, endTree);
+    let protectedWhen = 'run';
+    let protectedRevert = null;
+    const rejectProtected = () => {
+      console.log(`  ! 보호 경로가 바뀜(${protectedWhen === 'run' ? '실행기' : '검증 명령'}): ${protectedHit.join(', ')}. 거절하고 되돌립니다.`);
+      protectedRevert = restoreToTree(repo, runDir, startTree);
+      if (!protectedRevert) console.log('  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않습니다. 거절은 기록했으니 파일은 리뷰 화면에서 되돌리세요.');
+    };
+    if (protectedHit.length) rejectProtected();
+    const verifyCommands = [...cfg.verify, ...checks];
+
     // Codex stopped on its limit: put the tree back and let Claude take the same task, unless told not to.
     let autoFallback = null;
-    if (limit && agent === 'codex' && !opts['no-fallback'] && !opts.agent && !quotaActive('claude') && claudeExe()) {
+    if (!protectedHit.length && limit && agent === 'codex' && !opts['no-fallback'] && !opts.agent && !quotaActive('claude') && claudeExe()) {
       const undone = startTree === endTree ? { restored: [], removed: [] } : restoreToTree(repo, runDir, startTree);
       if (undone) autoFallback = undone;
       else console.log('  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않아 Claude로 넘기지 않습니다. 리뷰 화면에서 처리하세요.');
@@ -795,19 +821,26 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     let verification = [];
     let verificationStatus = 'skipped';
     let verifiedTreeChanged = false;
-    if (!autoFallback && cfg.verify.length && !cancelled && executionOutcome !== 'unknown') {
-      console.log(`  verifying (${cfg.verify.length} command${cfg.verify.length > 1 ? 's' : ''})...`);
+    if (!autoFallback && !protectedHit.length && verifyCommands.length && !cancelled && executionOutcome !== 'unknown') {
+      console.log(`  verifying (${verifyCommands.length} command${verifyCommands.length > 1 ? 's' : ''})...`);
       // Without the sandbox the agent's code would run unprotected on the host: fail closed.
       verification = codex
-        ? await runVerification({ repo, runDir, runTemp, env, commands: cfg.verify, timeoutMs, codex })
-        : cfg.verify.map((command) => ({ command, status: 'unknown', exitCode: null, durationMs: 0, reason: 'no codex sandbox; not run unsandboxed', tail: '' }));
+        ? await runVerification({ repo, runDir, runTemp, env, commands: verifyCommands, timeoutMs, codex })
+        : verifyCommands.map((command) => ({ command, status: 'unknown', exitCode: null, durationMs: 0, reason: 'no codex sandbox; not run unsandboxed', tail: '' }));
       verificationStatus = verification.every((v) => v.status === 'passed') ? 'passed'
         : verification.some((v) => v.status === 'unknown') ? 'unknown' : 'failed';
-      verifiedTreeChanged = snapshotTree(repo, runDir) !== endTree;
+      const verifiedTree = snapshotTree(repo, runDir);
+      verifiedTreeChanged = verifiedTree !== endTree;
+      // A script the agent planted can rewrite the checks while they run: same rule, same rejection.
+      const touched = touchedProtected(endTree, verifiedTree);
+      if (touched.length) {
+        ({ protectedHit, protectedWhen, verificationStatus } = { protectedHit: touched, protectedWhen: 'verify', verificationStatus: 'failed' });
+        rejectProtected();
+      }
     }
     // Host-side Unity check after the sandboxed commands. It may make Unity write .meta files, which
     // the user commits separately, so it runs after the tree-change check above.
-    if (!autoFallback && cfg.unity && !cancelled && executionOutcome !== 'unknown') {
+    if (!autoFallback && !protectedHit.length && cfg.unity && !cancelled && executionOutcome !== 'unknown') {
       console.log('  unity check (host: recompile + console)...');
       verification.push(await unityCheck({ repo, runDir, index: verification.length }));
       verificationStatus = verification.every((v) => v.status === 'passed') ? 'passed'
@@ -821,7 +854,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     // changed nothing is not retried: the failure was already there (environment, earlier state)
     // or the agent stopped to ask, and a second run would fail the same way.
     let autoRetry = null;
-    if (verificationStatus === 'failed' && executionOutcome === 'completed' && !retryOf && !limit && !opts['no-retry']) {
+    if (verificationStatus === 'failed' && executionOutcome === 'completed' && !protectedHit.length && !retryOf && !limit && !opts['no-retry']) {
       if (startTree === endTree) {
         console.log('  ! 검증 실패지만 변경이 없어 재시도하지 않습니다(실패가 run 전부터 있었거나 실행기가 멈춰 질문함).');
       } else {
@@ -836,6 +869,9 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
       // The retry's prompt carries the handoff; the duplicate-command check compares the original.
       ...(baseTask ? { baseTask } : {}),
       ...(reviewPoints.length ? { reviewPoints } : {}),
+      ...(checks.length ? { checks } : {}),
+      ...(protectedPaths.length ? { protected: protectedPaths } : {}),
+      ...(protectedHit.length ? { protectedChanged: protectedHit, protectedChangedBy: protectedWhen } : {}),
       // Names only, never values: what the agent and verification could see.
       envPassed: Object.keys(env).sort(),
       agent, isolation: agent === 'claude' ? CLAUDE_ISOLATION : `codex os sandbox (${SANDBOX_MODE})`,
@@ -876,6 +912,15 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
         ...(autoFallback.backup ? { backup: autoFallback.backup } : {}), at, source: 'auto' });
       console.log(`\n  → 변경 ${autoFallback.restored.length + autoFallback.removed.length}개를 되돌렸습니다. 같은 명령을 Claude로 다시 실행합니다.\n`);
     }
+    // D5 holds even when the revert failed: the run is rejected either way, never left to be accepted.
+    if (protectedHit.length) {
+      const at = new Date().toISOString();
+      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'protected_changed', source: 'auto', at,
+        reason: `보호 경로(합격 검사)가 바뀜(${protectedWhen === 'run' ? '실행기' : '검증 명령'}): ${protectedHit.join(', ')}. `
+          + (protectedRevert ? '자동으로 되돌림' : '자동 되돌리기 실패, 파일은 리뷰 화면에서 되돌려야 함') });
+      if (protectedRevert) appendJsonl(REVERTS, { runId: id, restored: protectedRevert.restored, removed: protectedRevert.removed,
+        ...(protectedRevert.backup ? { backup: protectedRevert.backup } : {}), at, source: 'auto' });
+    }
     if (autoRetry) {
       const at = new Date().toISOString();
       appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'verification_failed',
@@ -897,7 +942,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     }
 
     if (autoFallback || autoRetry) return { id, fallback: !!autoFallback, ...(autoRetry ? { handoff: handoffText(verification) } : {}) };
-    if (executionOutcome !== 'cancelled' && executionOutcome !== 'unknown') {
+    if (executionOutcome !== 'cancelled' && executionOutcome !== 'unknown' && !protectedHit.length) {
       // The run is already recorded; a reviewer problem must not turn it into a crash.
       try { await aiReview({ agent, record, runDir, repo, runTemp, codex }); } catch (e) { console.log(` ! ai review 실패: ${String(e.message || e).slice(0, 300)}`); }
     }
