@@ -2,7 +2,7 @@
 
 기존 코딩 에이전트(Codex, Claude Code)를 격리된 프로필로 실행하고, 실행 기록과 검증 결과를 한곳에서 확인하며, 실행 결과에 대한 판단을 빠른 타입 판단 모델(TypeSafe Jev)에 묻는 개인용 로컬 CLI.
 
-- 현재 설계: [docs/design/JevCode_System_Design_v0.6.md](docs/design/JevCode_System_Design_v0.6.md)
+- 현재 설계: [docs/design/JevCode_System_Design_v0.6.md](docs/design/JevCode_System_Design_v0.6.md) + [v0.7 초안](docs/design/JevCode_v0.7_draft.md) (전체 목록: [docs/design/](docs/design/README.md))
 - 변경 근거: [v0.6 changelog](docs/design/JevCode_v0.6_changelog.md), [v0.5 changelog](docs/design/JevCode_v0.5_changelog.md), [v0.4 changelog](docs/design/JevCode_v0.4_changelog.md), [v0.3 changelog](docs/design/JevCode_v0.3_changelog.md)
 
 ## 현재 단계

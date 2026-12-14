@@ -1,5 +1,7 @@
 # JevCode System Design
 
+> 이력 문서입니다. 현재 기준은 [v0.6 설계](JevCode_System_Design_v0.6.md)와 [v0.7 초안](JevCode_v0.7_draft.md)입니다. 전체 목록: [README](README.md).
+
 **Version:** 0.5  
 **Status:** Jev를 판단 계층으로 복원하고 A0 shadow 검증을 추가한 설계 초안  
 **Date:** 21 September 2026  
