@@ -92,9 +92,9 @@ export function normalizeReview(raw, targets) {
 
 // Reviewer commands. Claude gets read-only file tools; Codex runs in its read-only sandbox. Both
 // skip user config, MCP and session files the same way the agent runs do.
-export function reviewerCommand(reviewer, { exe, schemaFile, lastFile, model, hermetic = [] }) {
+export function reviewerCommand(reviewer, { exe, schemaFile, lastFile, model, hermetic = [], schema = SCHEMA }) {
   if (reviewer === 'claude') {
-    return [exe, '-p', '--output-format', 'json', '--json-schema', JSON.stringify(SCHEMA),
+    return [exe, '-p', '--output-format', 'json', '--json-schema', JSON.stringify(schema),
       '--restricted', '--tools', 'Read', 'Glob', 'Grep', '--strict-mcp-config', '--no-session-persistence',
       '--disable-slash-commands', ...(model ? ['--model', model] : [])];
   }
@@ -114,18 +114,25 @@ export function parseReviewerOutput(reviewer, { stdout, lastMessage }) {
   return { raw: JSON.parse(lastMessage), usage: null };
 }
 
-async function askLocal(prompt) {
-  const url = process.env.JEVCODE_LOCAL_URL || 'http://127.0.0.1:11434';
-  const model = process.env.JEVCODE_LOCAL_MODEL;
+export async function askLocal(prompt, { schema = SCHEMA, model = process.env.JEVCODE_LOCAL_MODEL, url = process.env.JEVCODE_LOCAL_URL || 'http://127.0.0.1:11434' } = {}) {
   if (!model) throw new Error('JEVCODE_LOCAL_MODEL이 없습니다');
   const res = await fetch(`${url}/api/chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, stream: false, format: SCHEMA, options: { temperature: 0 }, messages: [{ role: 'user', content: prompt }] }),
+    body: JSON.stringify({ model, stream: false, format: schema, options: { temperature: 0 }, messages: [{ role: 'user', content: prompt }] }),
     signal: AbortSignal.timeout(10 * 60_000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const body = await res.json();
   return { raw: JSON.parse(body.message?.content || 'null'), usage: { input: body.prompt_eval_count ?? null, output: body.eval_count ?? null }, model };
+}
+
+// Fail-closed check of JobLauncher.exe's final state (shared by AI review and plan critique).
+export function checkLauncherState(state) {
+  if (!state) throw new Error('launcher state missing');
+  if (state.terminatedBy === 'timeout') throw new Error('timeout');
+  if (!['none', 'linger'].includes(state.terminatedBy)) throw new Error(String(state.terminatedBy || 'terminated'));
+  if (state.activeProcesses !== 0) throw new Error(`active processes: ${state.activeProcesses}`);
+  if (state.mainExitCode !== 0) throw new Error(`exit ${state.mainExitCode ?? 'unknown'}`);
 }
 
 // Never throws: a reviewer failure is recorded and every point stays 'unknown'.
@@ -150,10 +157,14 @@ export async function reviewRun({ reviewer, runDir, record, verification, exes, 
       const schemaFile = path.join(runDir, 'review-schema.json');
       const lastFile = path.join(runDir, 'review-last.txt');
       const stdoutFile = path.join(runDir, 'review.out.txt');
+      const stateFile = path.join(runDir, 'review.launcher.json');
+      fs.rmSync(lastFile, { force: true });
+      fs.rmSync(stdoutFile, { force: true });
+      fs.rmSync(stateFile, { force: true });
       fs.writeFileSync(schemaFile, JSON.stringify(SCHEMA));
       const command = reviewerCommand(reviewer, { exe: exes[reviewer], schemaFile, lastFile, model, hermetic });
-      const { state } = await launch(command, { stdinFile: promptFile, stdoutFile, stderrFile: path.join(runDir, 'review.err.txt'), stateFile: path.join(runDir, 'review.launcher.json') });
-      if (state?.terminatedBy === 'timeout') throw new Error('timeout');
+      const { state } = await launch(command, { stdinFile: promptFile, stdoutFile, stderrFile: path.join(runDir, 'review.err.txt'), stateFile });
+      checkLauncherState(state);
       got = parseReviewerOutput(reviewer, {
         stdout: fs.existsSync(stdoutFile) ? fs.readFileSync(stdoutFile, 'utf8') : '',
         lastMessage: fs.existsSync(lastFile) ? fs.readFileSync(lastFile, 'utf8') : '',

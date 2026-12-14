@@ -11,6 +11,7 @@
 //   jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n]
 //               [--prompt-file f] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"
 //   jevcode plan check <task-file>   (v0.7: acceptance checks must fail on the current code)
+//   jevcode plan critique <plan-id> [--agent codex|claude] [--model m] [--local-preflight]  (v0.7 D3)
 //   jevcode log [n] | show <id> | stats
 //   jevcode review <id> accept|reject [--cause <cause>] [reason]
 //   jevcode ui                      (local review screen, see ui.mjs)
@@ -28,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { CAUSES, FIELDS_SENT, buildState, formatDecision, providers, runShadow } from './decisions.mjs';
 import { ensureGate } from './gate.mjs';
 import { chooseReviewer, handoffText, readReview, reviewRun } from './review.mjs';
-import { judgePlan } from './plan.mjs';
+import { chooseCritic, critiquePlan, judgePlan, preflightCritiqueLocal } from './plan.mjs';
 import { badProtectedRule, protectedHits, splitTask } from './taskfile.mjs';
 import { restoreToTree, snapshotTree } from './tree.mjs';
 import { runEnv } from './env.mjs';
@@ -196,7 +197,21 @@ function ensureLauncher() {
 // It may be missing: Claude runs then still start, but verification is not run unsandboxed.
 function codexExe() {
   const r = spawnSync('where.exe', ['codex'], { encoding: 'utf8' });
-  return (r.stdout || '').split(/\r?\n/).find((l) => l.toLowerCase().endsWith('.exe')) || null;
+  const lines = (r.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const exe = lines.find((l) => l.toLowerCase().endsWith('.exe'));
+  if (exe) return exe;
+  // Global npm install puts codex.cmd on PATH while JobLauncher needs the native .exe binary.
+  for (const cmd of lines.filter((l) => l.toLowerCase().endsWith('.cmd'))) {
+    const dir = path.dirname(cmd);
+    for (const rel of [
+      ['node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'],
+      ['node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'],
+    ]) {
+      const cand = path.join(dir, ...rel);
+      if (fs.existsSync(cand)) return cand;
+    }
+  }
+  return null;
 }
 
 function codexVersion(codex) {
@@ -1125,12 +1140,24 @@ function cmdStats() {
   }
 }
 
-// jevcode plan check <task-file> (design v0.7 step 2): rules only, no model. The acceptance checks
-// run once on the current code in the same sandbox as verification and must fail there.
+function findPlan(id) {
+  const plansRoot = path.join(ROOT, 'plans');
+  const entries = fs.existsSync(plansRoot) ? fs.readdirSync(plansRoot).filter((d) => d.startsWith(id)) : [];
+  if (entries.length !== 1) die(entries.length ? `ambiguous plan id ${id}` : `no plan ${id}`);
+  const planDir = path.join(plansRoot, entries[0]);
+  const checkFile = path.join(planDir, 'check.json');
+  const taskFile = path.join(planDir, 'task.md');
+  if (!fs.existsSync(checkFile) || !fs.existsSync(taskFile)) die(`계획 기록이 손상되었습니다: ${planDir}`);
+  return { id: entries[0], planDir, checkRecord: JSON.parse(fs.readFileSync(checkFile, 'utf8')), plan: splitTask(fs.readFileSync(taskFile, 'utf8')) };
+}
+
+// jevcode plan check <task-file> (v0.7 step 2) | jevcode plan critique <plan-id> (v0.7 step 3, D3).
 async function cmdPlan(argv) {
-  const { rest } = parseArgs(argv, {});
-  const [sub, file] = rest;
-  if (sub !== 'check' || !file) die('usage: jevcode plan check <task-file>');
+  const [sub, ...restArgs] = argv;
+  if (sub === 'critique') return cmdPlanCritique(restArgs);
+  const { rest } = parseArgs(restArgs, {});
+  const [file] = rest;
+  if (sub !== 'check' || !file) die('usage: jevcode plan check <task-file> | jevcode plan critique <plan-id> [--agent codex|claude] [--model m] [--local-preflight]');
   const plan = splitTask(fs.readFileSync(file, 'utf8'));
   const repo = repoRoot();
   const cfg = readConfig()[repoKey(repo)] || { timeoutMin: 30 };
@@ -1182,6 +1209,74 @@ async function cmdPlan(argv) {
   if (!verdict.ok) process.exit(1);
 }
 
+async function cmdPlanCritique(argv) {
+  const { opts, rest } = parseArgs(argv, { agent: 'value', model: 'value', 'local-preflight': 'bool' });
+  const [id] = rest;
+  if (!id || rest.length > 1 || id.startsWith('-')) die('usage: jevcode plan critique <plan-id> [--agent codex|claude] [--model m] [--local-preflight]');
+  const agent = opts.agent || 'codex';
+  if (!['codex', 'claude'].includes(agent)) die('--agent takes codex or claude');
+  const { planDir, checkRecord, plan } = findPlan(id);
+  if (!checkRecord.ok) die(`계획 형식 검사(jevcode plan check)를 통과한 계획만 비판할 수 있습니다: ${checkRecord.id}`);
+  if (!fs.existsSync(checkRecord.repo)) die(`저장소 경로가 없습니다: ${checkRecord.repo}`);
+
+  let localPreflight = null;
+  if (opts['local-preflight'] || process.env.JEVCODE_LOCAL_PREFLIGHT === '1') {
+    if (!process.env.JEVCODE_LOCAL_MODEL) die('로컬 사전 거르기(--local-preflight / JEVCODE_LOCAL_PREFLIGHT=1)에는 JEVCODE_LOCAL_MODEL이 필요합니다.');
+    console.log(`plan critique preflight ${checkRecord.id} (local: ${process.env.JEVCODE_LOCAL_MODEL})...`);
+    localPreflight = await preflightCritiqueLocal({ planDir, plan, checkRecord, repo: checkRecord.repo, isTracked: (p) => isTracked(checkRecord.repo, p) });
+    const lBlock = localPreflight.issues.filter((i) => i.severity === 'blocking').length;
+    const lWarn = localPreflight.issues.filter((i) => i.severity === 'warning').length;
+    console.log(`  로컬 사전 거르기: ${localPreflight.verdict} (차단 ${lBlock} · 경고 ${lWarn}, ${fmtMs(localPreflight.latencyMs)})${localPreflight.error ? `  ! ${localPreflight.error}` : ''}`);
+    for (const i of localPreflight.issues) console.log(`  ${i.severity === 'blocking' ? '✗' : '!'} [${i.area}] ${i.detail}`);
+    if (localPreflight.summary) console.log(`  요약: ${localPreflight.summary}`);
+    if (localPreflight.blocked) {
+      fs.rmSync(path.join(planDir, 'critique.json'), { force: true });
+      console.log(`  로컬 사전 거르기에서 차단되어 클라우드 호출을 건너뜁니다. 기록: ${path.join(planDir, 'critique-local.json')}`);
+      process.exit(1);
+    }
+    console.log('  로컬 단독 통과는 인정하지 않으므로 반대 클라우드 모델로 최종 비판합니다.');
+  }
+
+  const claude = claudeExe();
+  const codex = codexExe();
+  const other = agent === 'codex' ? 'claude' : 'codex';
+  const usable = (name) => (name === 'claude' ? !!claude && !quotaActive('claude') : name === 'codex' ? !!codex && !quotaActive('codex') : false);
+  const critic = chooseCritic(agent, usable);
+  if (!critic) {
+    const limit = quotaActive(other);
+    if (limit) die(`계획 비판 모델(${other})이 ${hhmm(limit.until)}까지 사용 한도 상태입니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
+    die(`계획 비판 모델(${other})의 실행 파일을 찾지 못했습니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
+  }
+  ensureLauncher();
+  if (critic === 'codex') checkSandboxGate(codex, codexVersion(codex));
+
+  console.log(`plan critique ${checkRecord.id} (executor: ${agent}, critic: ${critic}${opts.model ? ` ${opts.model}` : ''})...`);
+  const runTemp = path.join(TEMP_ROOT, `critique-${checkRecord.id}`);
+  const critiqueState = path.join(planDir, 'critique-state');
+  fs.mkdirSync(runTemp, { recursive: true });
+  fs.mkdirSync(critiqueState, { recursive: true });
+  const env = runEnv(process.env, { TEMP: runTemp, TMP: runTemp, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' });
+  let result;
+  try {
+    result = await critiquePlan({
+      critic, agent, planDir, plan, checkRecord, exes: { claude, codex },
+      model: opts.model || null, localPreflight,
+      hermetic: ['-c', `windows.sandbox=${SANDBOX_MODE}`, ...HERMETIC, '-c', skillsOffArg(), '-c', `sqlite_home=${critiqueState}`, '-c', `log_dir=${critiqueState}`],
+      launch: (command, files) => launch({ ...files, timeoutMs: 10 * 60000, command, env, cwd: checkRecord.repo }),
+    });
+  } finally {
+    fs.rmSync(critiqueState, { recursive: true, force: true });
+    fs.rmSync(runTemp, { recursive: true, force: true });
+  }
+  const blocking = result.issues.filter((i) => i.severity === 'blocking').length;
+  const warnings = result.issues.filter((i) => i.severity === 'warning').length;
+  console.log(`  판정: ${result.verdict} (차단 ${blocking} · 경고 ${warnings}, ${fmtMs(result.latencyMs)})${result.error ? `  ! ${result.error}` : ''}`);
+  for (const i of result.issues) console.log(`  ${i.severity === 'blocking' ? '✗' : '!'} [${i.area}] ${i.detail}`);
+  if (result.summary) console.log(`  요약: ${result.summary}`);
+  console.log(`  기록: ${path.join(planDir, 'critique.json')}`);
+  if (!result.ok) process.exit(1);
+}
+
 // ---------------------------------------------------------------- main
 
 const [command, ...argv] = process.argv.slice(2);
@@ -1192,7 +1287,7 @@ const commands = {
   'check-unity': cmdCheckUnity,
 };
 if (!commands[command]) {
-  console.log('usage: jevcode init|run|plan check <file>|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
+  console.log('usage: jevcode init|run|plan check|plan critique|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
   process.exit(command ? 1 : 0);
 }
 await commands[command](argv);

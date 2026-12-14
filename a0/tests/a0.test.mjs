@@ -241,19 +241,22 @@ test('a reviewer process that fails or prints junk leaves every point unknown, n
   const runDir = tmp('rv');
   fs.writeFileSync(path.join(runDir, 'diff.patch'), 'diff --git a/x b/x\n');
   const record = { task: 't', reviewPoints: ['[터미널] a', '[Play] b'], lastMessage: '다 됐다' };
-  const junk = async (command, files) => { fs.writeFileSync(files.stdoutFile, 'not json'); return { state: { terminatedBy: null } }; };
+  const okState = { terminatedBy: 'none', mainExitCode: 0, activeProcesses: 0 };
+  const junk = async (command, files) => { fs.writeFileSync(files.stdoutFile, 'not json'); return { state: okState }; };
   const bad = await review.reviewRun({ reviewer: 'claude', runDir, record, verification: [], exes: { claude: 'c' }, launch: junk });
   assert.ok(bad.error);
   assert.deepEqual(bad.points.map((p) => [p.index, p.status]), [[0, 'unknown']]);
   const good = async (command, files) => {
     assert.ok(command.includes('--restricted') && !command.includes('Edit') && !command.includes('Write'));
     fs.writeFileSync(files.stdoutFile, JSON.stringify({ is_error: false, usage: {}, structured_output: { summary: 'ok', points: [{ index: 0, status: 'pass', evidence: 'diff x' }] } }));
-    return { state: { terminatedBy: null } };
+    return { state: okState };
   };
   const ok = await review.reviewRun({ reviewer: 'claude', runDir, record, verification: [], exes: { claude: 'c' }, launch: good });
   assert.equal(ok.error, null);
   assert.equal(ok.points[0].status, 'pass');
   assert.equal(review.readReview(runDir).points[0].status, 'pass');
+  const crashed = await review.reviewRun({ reviewer: 'codex', runDir, record, verification: [], exes: { codex: 'x' }, launch: async () => ({ state: { terminatedBy: 'none', mainExitCode: 1, activeProcesses: 0 } }) });
+  assert.deepEqual([crashed.error, crashed.points[0].status], ['exit 1', 'unknown']);
 });
 
 test('retry handoff carries the failed verification output', () => {
@@ -336,4 +339,146 @@ test('plan check: acceptance checks must fail now, check files should be protect
   const typo = judgePlan({ ...base, checks: ['node checks/missng.mjs'], results: [{ command: 'node checks/missng.mjs', status: 'failed' }] });
   assert.equal(typo.ok, true);
   assert.match(typo.warnings.join('\n'), /git에 없는 파일.*checks\/missng\.mjs/, 'a check failing on a typo is flagged');
+});
+
+test('plan critique: strictly opposite cloud model and fail-closed normalization', async () => {
+  const { chooseCritic, normalizeCritique, critiquePlan } = await import('../plan.mjs');
+  assert.equal(chooseCritic('codex', () => true), 'claude');
+  assert.equal(chooseCritic('claude', () => true), 'codex');
+  assert.equal(chooseCritic('codex', (n) => n === 'codex'), null, 'never falls back to the same model');
+  assert.equal(chooseCritic('claude', (n) => n === 'claude'), null);
+  assert.equal(chooseCritic('local', () => true), null);
+
+  assert.equal(normalizeCritique({ verdict: 'pass', summary: '준비됨', issues: [] }).ok, true);
+  assert.equal(normalizeCritique({ verdict: 'pass', summary: '준비됨', issues: [{ severity: 'warning', area: 'points', detail: '보완 권장' }] }).ok, true);
+  const blocked = normalizeCritique({ verdict: 'pass', summary: 'ok', issues: [{ severity: 'blocking', area: 'checks', detail: '검사가 빈 구현도 통과시킴' }] });
+  assert.deepEqual([blocked.ok, blocked.verdict], [false, 'revise']);
+  assert.deepEqual([normalizeCritique({ verdict: 'pass', summary: '  ', issues: [] }).ok, normalizeCritique({ verdict: 'pass', summary: '  ', issues: [] }).verdict], [false, 'unknown']);
+  assert.equal(normalizeCritique({ verdict: 'revise', summary: '수정 필요', issues: [] }).ok, false);
+  for (const bad of [null, 'junk', { verdict: 'maybe', summary: 'x', issues: [] }, { verdict: 'pass', summary: 'x', issues: [{ severity: 'bad', area: 'checks', detail: 'x' }] }, { verdict: 'pass', summary: 'x', issues: [{ severity: 'blocking', area: 'checks', detail: '' }] }]) {
+    assert.deepEqual([normalizeCritique(bad).ok, normalizeCritique(bad).verdict], [false, 'unknown']);
+  }
+
+  const planDir = tmp('crit');
+  const plan = { task: '기능 추가\n', checks: ['node checks/x.mjs'], protected: ['checks/'], reviewPoints: ['[터미널] 통과'] };
+  const checkRecord = { id: 'p1', checks: [{ command: 'node checks/x.mjs', status: 'failed', exitCode: 1, tail: 'AssertionError' }], warnings: [] };
+
+  const okState = { terminatedBy: 'none', mainExitCode: 0, activeProcesses: 0 };
+
+  const junkOut = await critiquePlan({
+    critic: 'claude', agent: 'codex', planDir, plan, checkRecord, exes: { claude: 'c' },
+    launch: async (_cmd, files) => { fs.writeFileSync(files.stdoutFile, 'not json'); return { state: okState }; },
+  });
+  assert.deepEqual([junkOut.ok, junkOut.verdict], [false, 'unknown']);
+  assert.ok(junkOut.error);
+
+  const timedOut = await critiquePlan({
+    critic: 'claude', agent: 'codex', planDir, plan, checkRecord, exes: { claude: 'c' },
+    launch: async () => ({ state: { terminatedBy: 'timeout', mainExitCode: null, activeProcesses: 0 } }),
+  });
+  assert.deepEqual([timedOut.ok, timedOut.error], [false, 'timeout']);
+
+  const passed = await critiquePlan({
+    critic: 'claude', agent: 'codex', planDir, plan, checkRecord, exes: { claude: 'c' },
+    launch: async (command, files) => {
+      assert.ok(command.includes('--restricted') && !command.includes('Edit') && !command.includes('Write'));
+      assert.ok(command[command.indexOf('--json-schema') + 1].includes('"verdict"'));
+      fs.writeFileSync(files.stdoutFile, JSON.stringify({ is_error: false, usage: { input_tokens: 10, output_tokens: 5 },
+        structured_output: { verdict: 'pass', summary: '합격 검사가 요구를 잡음', issues: [] } }));
+      return { state: { terminatedBy: 'linger', mainExitCode: 0, activeProcesses: 0 } };
+    },
+  });
+  assert.deepEqual([passed.ok, passed.verdict, passed.error], [true, 'pass', null]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(planDir, 'critique.json'), 'utf8')).verdict, 'pass');
+
+  const revised = await critiquePlan({
+    critic: 'codex', agent: 'claude', planDir, plan, checkRecord, exes: { codex: 'x' },
+    launch: async (command) => {
+      assert.ok(command.includes('--sandbox') && command.includes('read-only'));
+      const lastFile = command[command.indexOf('-o') + 1];
+      fs.writeFileSync(lastFile, JSON.stringify({ verdict: 'revise', summary: '경계 누락', issues: [{ severity: 'blocking', area: 'scope', detail: '빈 입력 처리 미정의' }] }));
+      return { state: okState };
+    },
+  });
+  assert.deepEqual([revised.ok, revised.verdict, revised.issues.length], [false, 'revise', 1]);
+
+  // Re-running critique removes stale lastFile/stdoutFile before launch, even if main exits 0 without writing.
+  fs.writeFileSync(path.join(planDir, 'critique-last.txt'), JSON.stringify({ verdict: 'pass', summary: 'stale', issues: [] }));
+  const staleCodex = await critiquePlan({
+    critic: 'codex', agent: 'claude', planDir, plan, checkRecord, exes: { codex: 'x' },
+    launch: async () => ({ state: okState }),
+  });
+  assert.deepEqual([staleCodex.ok, staleCodex.verdict], [false, 'unknown']);
+  fs.writeFileSync(path.join(planDir, 'critique.out.txt'), JSON.stringify({ is_error: false, structured_output: { verdict: 'pass', summary: 'stale', issues: [] } }));
+  const staleClaude = await critiquePlan({
+    critic: 'claude', agent: 'codex', planDir, plan, checkRecord, exes: { claude: 'c' },
+    launch: async () => ({ state: okState }),
+  });
+  assert.deepEqual([staleClaude.ok, staleClaude.verdict], [false, 'unknown']);
+
+  // Launcher failures always fail closed: missing state, active processes, non-zero exit.
+  for (const [state, err] of [
+    [null, 'launcher state missing'],
+    [{ terminatedBy: 'none', mainExitCode: 0, activeProcesses: 1 }, 'active processes: 1'],
+    [{ terminatedBy: 'none', mainExitCode: 1, activeProcesses: 0 }, 'exit 1'],
+    [{ terminatedBy: 'none', mainExitCode: null, activeProcesses: 0 }, 'exit unknown'],
+  ]) {
+    const r = await critiquePlan({
+      critic: 'codex', agent: 'claude', planDir, plan, checkRecord, exes: { codex: 'x' },
+      launch: async () => ({ state }),
+    });
+    assert.deepEqual([r.ok, r.verdict, r.error], [false, 'unknown', err]);
+  }
+});
+
+test('plan critique local preflight: only blocks early on revise, never approves alone', async () => {
+  const { preflightCritiqueLocal, critiquePlan } = await import('../plan.mjs');
+  const planDir = tmp('local-crit');
+  const plan = { task: '기능 추가\n', checks: ['node checks/x.mjs'], protected: ['checks/'], reviewPoints: [] };
+  const checkRecord = { id: 'p2', checks: [{ command: 'node checks/x.mjs', status: 'failed', exitCode: 1, tail: 'AssertionError' }], warnings: [] };
+
+  const repo = repoWith({ 'checks/x.mjs': 'assert.equal(add(2, 3), 5);\n' });
+  let seenPrompt = '';
+  const blocked = await preflightCritiqueLocal({
+    planDir, plan, checkRecord, repo, isTracked: (p) => p.replace(/\\/g, '/') === 'checks/x.mjs',
+    ask: async (p) => {
+      seenPrompt = p;
+      return { model: 'qwen3:8b', usage: { input: 50, output: 20 },
+        raw: { verdict: 'revise', summary: '검사 부실', issues: [{ severity: 'blocking', area: 'checks', detail: '상수 반환도 통과' }] } };
+    },
+  });
+  assert.match(seenPrompt, /=== ACCEPTANCE CHECK FILES ===[\s\S]*--- checks\/x\.mjs ---[\s\S]*assert\.equal\(add\(2, 3\), 5\)/);
+  assert.deepEqual([blocked.blocked, blocked.verdict, blocked.model], [true, 'revise', 'qwen3:8b']);
+  assert.equal('ok' in blocked, false, 'local preflight never carries an approval ok flag');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(planDir, 'critique-local.json'), 'utf8')).blocked, true);
+
+  const emptyRevise = await preflightCritiqueLocal({
+    planDir, plan, checkRecord,
+    ask: async () => ({ model: 'qwen3:8b', usage: null, raw: { verdict: 'revise', summary: '', issues: [] } }),
+  });
+  assert.equal(emptyRevise.blocked, false, 'reasonless local revise does not short-circuit');
+
+  const localPass = await preflightCritiqueLocal({
+    planDir, plan, checkRecord,
+    ask: async () => ({ model: 'qwen3:8b', usage: null, raw: { verdict: 'pass', summary: '문제 없어 보임', issues: [] } }),
+  });
+  assert.deepEqual([localPass.blocked, localPass.verdict], [false, 'pass']);
+
+  const localErr = await preflightCritiqueLocal({
+    planDir, plan, checkRecord,
+    ask: async () => { throw new Error('ECONNREFUSED'); },
+  });
+  assert.deepEqual([localErr.blocked, localErr.verdict, localErr.error], [false, 'unknown', 'ECONNREFUSED']);
+
+  // Cloud critique records localPreflight alongside the cloud verdict for side-by-side tracking.
+  const cloud = await critiquePlan({
+    critic: 'claude', agent: 'codex', planDir, plan, checkRecord, exes: { claude: 'c' }, localPreflight: localPass,
+    launch: async (_cmd, files) => {
+      fs.writeFileSync(files.stdoutFile, JSON.stringify({ is_error: false, usage: {}, structured_output: { verdict: 'pass', summary: '클라우드 통과', issues: [] } }));
+      return { state: { terminatedBy: 'none', mainExitCode: 0, activeProcesses: 0 } };
+    },
+  });
+  assert.equal(cloud.ok, true);
+  assert.equal(cloud.localPreflight.verdict, 'pass');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(planDir, 'critique.json'), 'utf8')).localPreflight.model, 'qwen3:8b');
 });

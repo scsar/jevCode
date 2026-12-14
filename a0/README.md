@@ -155,6 +155,16 @@ run 전에 작업 파일을 규칙으로 검사합니다. 모델을 부르지 �
 - 합격 검사는 run의 검증과 같은 Codex 샌드박스에서 한 번씩 돕니다. 저장소 설정의 `verify`는 기존 회귀 검사라 지금 통과하는 게 정상이므로 여기서는 돌리지 않습니다. 검사 중에는 run과 같은 저장소 잠금을 잡습니다.
 - 결과는 `%LOCALAPPDATA%\JevCode\a0\plans\<id>\`(`task.md` 사본, `check.json`, 검사 출력)에 남습니다. 지금은 기록만 하고, 계획 승인(v0.7 다음 단계)에서 "검사를 통과한 계획만 승인"으로 씁니다.
 
+#### 계획 비판 (`jevcode plan critique <계획 ID> [--agent codex|claude] [--model <모델>] [--local-preflight]`)
+
+`jevcode plan check`를 통과한 계획을 실행기와 **다른 클라우드 모델**이 실행 전에 비판합니다(설계 v0.7 D3).
+
+- **반대 모델 강제:** `--agent codex`(기본)이면 `claude`, `--agent claude`이면 `codex`만 씁니다. 반대 모델이 없거나 한도 상태면 같은 모델로 폴백하지 않고 멈춥니다.
+- **격리:** AI 리뷰어와 같은 읽기 전용 격리(Claude `--restricted --tools Read Glob Grep`, Codex `--sandbox read-only`)로 저장소와 검사 스크립트를 읽습니다.
+- **판정(fail-closed):** `verdict: pass`이고 `blocking` 항목이 0개이며 요약이 있을 때만 통과(`exit 0`)합니다. 형식 오류, 프로세스 오류, 시간 초과, `blocking` 항목이 하나라도 있으면 미통과(`exit 1`)입니다.
+- **로컬 사전 거르기(선택):** `--local-preflight` 또는 `JEVCODE_LOCAL_PREFLIGHT=1`(전제: `JEVCODE_LOCAL_MODEL`)을 켜면 클라우드 호출 전에 로컬(Ollama)이 먼저 훑습니다. 로컬이 `revise`를 내면 클라우드 토큰을 쓰지 않고 즉시 중단(`critique-local.json`)하고, `pass`나 오류면 단독 통과시키지 않고 반대 클라우드 모델로 최종 비판합니다(비교용으로 `critique.json`의 `localPreflight`에 함께 기록).
+- 결과는 같은 `plans/<id>/critique.json`에 남습니다. 클라우드 토큰을 사용합니다.
+
 ```markdown
 src/Core/Damage.cs에 방어력 감쇠를 넣는다. ...
 
