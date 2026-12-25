@@ -19,16 +19,19 @@ const NAMES = [
 // Tool settings by prefix; a name that looks like a secret is still dropped.
 const PREFIXES = ['DOTNET_', 'NUGET_', 'MSBUILD', 'UNITY_'];
 const SECRET = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH/i;
+// A proxy value with user:pass@ (with or without a scheme) carries a credential; pass it only when listed in JEVCODE_ENV_PASS.
+const PROXY_WITH_USER = (name, value) => /^(HTTPS?|ALL)_PROXY$/i.test(name) && String(value).includes('@');
 
 // Windows environment names are case-insensitive ("Path" and "PATH" are the same variable).
 export function runEnv(source = process.env, extra = {}) {
   const wanted = new Set(NAMES.map((n) => n.toUpperCase()));
-  for (const n of String(source.JEVCODE_ENV_PASS || '').split(',').map((s) => s.trim()).filter(Boolean)) wanted.add(n.toUpperCase());
+  const optIn = new Set(String(source.JEVCODE_ENV_PASS || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean));
+  for (const n of optIn) wanted.add(n);
   const env = {};
   for (const [name, value] of Object.entries(source)) {
     const upper = name.toUpperCase();
     const byPrefix = PREFIXES.some((p) => upper.startsWith(p.toUpperCase())) && !SECRET.test(name);
-    if (wanted.has(upper) || byPrefix) env[name] = value;
+    if ((wanted.has(upper) || byPrefix) && (optIn.has(upper) || !PROXY_WITH_USER(name, value))) env[name] = value;
   }
   return { ...env, ...extra };
 }

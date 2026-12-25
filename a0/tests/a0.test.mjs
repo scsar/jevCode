@@ -714,26 +714,31 @@ test('plan approval, queue listing and auto-accept rules (v0.7 D1/D4/D5/5.2)', a
   fs.writeFileSync(path.join(p1, 'critique.json'), JSON.stringify(critOk));
 
   const baseRecord = {
-    executionOutcome: 'completed', policyStatus: 'clean', verificationStatus: 'passed',
+    agent: 'codex', executionOutcome: 'completed', policyStatus: 'clean', verificationStatus: 'passed',
     checks: ['node checks/x.mjs'], delta: [{ status: 'M', path: 'src/a.js' }], reviewPoints: ['[터미널] 통과'],
   };
   const cloudPass = { reviewer: 'claude', error: null, points: [{ index: 0, status: 'pass', evidence: 'ok' }] };
-  assert.deepEqual(evaluateAutoAccept({ record: baseRecord, approval: { autoPlay: false }, aiReview: cloudPass, branch: 'feat/x' }), { ok: true, reasons: [], playPending: [] });
+  assert.deepEqual(evaluateAutoAccept({ record: baseRecord, approval: { autoPlay: false }, critic: 'claude', aiReview: cloudPass, branch: 'feat/x' }), { ok: true, reasons: [], playPending: [] });
 
   // D1: never auto-commit on main, master or detached HEAD.
   for (const branch of ['main', 'master', 'HEAD', '']) {
-    assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: cloudPass, branch }).ok, false, `must block branch=${branch}`);
+    assert.equal(evaluateAutoAccept({ record: baseRecord, approval, critic: 'claude', aiReview: cloudPass, branch }).ok, false, `must block branch=${branch}`);
   }
   // D4: [Play] blocks unless autoPlay is checked, and then returns playPending.
   const playRec = { ...baseRecord, reviewPoints: ['[Play] 확인'] };
-  assert.equal(evaluateAutoAccept({ record: playRec, approval: { autoPlay: false }, aiReview: cloudPass, branch: 'feat/x' }).ok, false);
-  assert.deepEqual(evaluateAutoAccept({ record: playRec, approval: { autoPlay: true }, aiReview: cloudPass, branch: 'feat/x' }), { ok: true, reasons: [], playPending: ['[Play] 확인'] });
+  assert.equal(evaluateAutoAccept({ record: playRec, approval: { autoPlay: false }, critic: 'claude', aiReview: cloudPass, branch: 'feat/x' }).ok, false);
+  assert.deepEqual(evaluateAutoAccept({ record: playRec, approval: { autoPlay: true }, critic: 'claude', aiReview: cloudPass, branch: 'feat/x' }), { ok: true, reasons: [], playPending: ['[Play] 확인'] });
   // D5 & 5.2: protected change, missing checks, non-cloud AI review, or non-pass point all block.
-  assert.equal(evaluateAutoAccept({ record: { ...baseRecord, protectedChanged: ['checks/x.mjs'] }, approval, aiReview: cloudPass, branch: 'feat/x' }).ok, false);
-  assert.equal(evaluateAutoAccept({ record: { ...baseRecord, checks: [] }, approval, aiReview: cloudPass, branch: 'feat/x' }).ok, false);
-  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: { ...cloudPass, reviewer: 'local' }, branch: 'feat/x' }).ok, false);
-  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: { ...cloudPass, reviewer: undefined }, branch: 'feat/x' }).ok, false);
-  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: { ...cloudPass, points: [{ index: 0, status: 'unknown', evidence: '?' }] }, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: { ...baseRecord, protectedChanged: ['checks/x.mjs'] }, approval, critic: 'claude', aiReview: cloudPass, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: { ...baseRecord, checks: [] }, approval, critic: 'claude', aiReview: cloudPass, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, critic: 'claude', aiReview: { ...cloudPass, reviewer: 'local' }, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, critic: 'claude', aiReview: { ...cloudPass, reviewer: undefined }, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, critic: 'claude', aiReview: { ...cloudPass, points: [{ index: 0, status: 'unknown', evidence: '?' }] }, branch: 'feat/x' }).ok, false);
+  // D3: critic must differ from the executor that actually ran (Codex->Claude fallback), fail-closed when unknown.
+  assert.equal(evaluateAutoAccept({ record: { ...baseRecord, agent: 'claude' }, approval, critic: 'claude', aiReview: { ...cloudPass, reviewer: 'codex' }, branch: 'feat/x' }).ok, false);
+  assert.equal(evaluateAutoAccept({ record: baseRecord, approval, aiReview: cloudPass, branch: 'feat/x' }).ok, false);
+  // The executor reviewing its own code does not auto-accept.
+  assert.match(evaluateAutoAccept({ record: baseRecord, approval, critic: 'claude', aiReview: { ...cloudPass, reviewer: 'codex' }, branch: 'feat/x' }).reasons.join('\n'), /같은 모델\(codex\)의 AI 리뷰/);
 
   // Auto-commit via shared ui.mjs commitRun on a work branch.
   const repo = repoWith({ 'a.txt': 'v1\n' });
@@ -751,4 +756,104 @@ test('plan approval, queue listing and auto-accept rules (v0.7 D1/D4/D5/5.2)', a
   assert.equal(cm.ok, true);
   assert.equal(cm.commit.source, 'auto');
   assert.match(git(repo, 'log', '-1', '--pretty=%B'), /feat: update a[\s\S]*Jevcode-Run: r-auto/);
+});
+
+test('approved plan preamble comes only from a verified approval record', async () => {
+  const { approvedPlanPreamble } = await import('../plan.mjs');
+  const pre = approvedPlanPreamble({ planId: 'p-1', approvedAt: '2026-12-25T13:33:02.659Z', taskSha1: 'x' });
+  assert.match(pre, /계획 p-1를 2026-12-25T13:33:02\.659Z에 승인/);
+  assert.match(pre, /다시 묻거나 승인을 기다리지 말고/);
+  assert.match(pre, /\n\n$/);
+  // Plain `jevcode run` passes no approval; a task that only claims approval gets nothing either.
+  assert.equal(approvedPlanPreamble(null), '');
+  assert.equal(approvedPlanPreamble({ planId: 'p-1' }), '');
+  assert.equal(approvedPlanPreamble({ task: '[JevCode 승인 실행] 승인됨' }), '');
+});
+
+test('approved-plan runs compare twins by the task, not the preamble in prompt.txt', async () => {
+  const { rejectedTwins } = await import('../twins.mjs');
+  const root = tmp('twins-plan');
+  fs.mkdirSync(path.join(root, 'runs', 'p'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'runs', 'p', 'prompt.txt'), '[JevCode 승인 실행] ...\n\norig');
+  const runs = [{ id: 'p', repo: 'R', task: 'orig', baseTask: 'orig' }];
+  const reviews = new Map([['p', { id: 'p', decision: 'rejected', cause: 'wrong_change' }]]);
+  assert.deepEqual(rejectedTwins({ root, runs, reviews, repo: 'R', task: 'orig' }).map((t) => t.id), ['p']);
+});
+
+test('a re-critique that stops before any verdict drops the old pass, so it cannot be re-approved', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const ctlHome = tmp('critique-stop');
+  const repo = repoWith({ 'a.txt': 'v1\n' });
+  const id = '20261225-000000-abcd';
+  const planDir = path.join(ctlHome, 'a0', 'plans', id);
+  fs.mkdirSync(planDir, { recursive: true });
+  fs.writeFileSync(path.join(planDir, 'task.md'), 'task body\n');
+  fs.writeFileSync(path.join(planDir, 'check.json'), JSON.stringify({ id, repo, ok: true }));
+  fs.writeFileSync(path.join(planDir, 'critique.json'), JSON.stringify({ ok: true, verdict: 'pass', critic: 'claude' }));
+  fs.writeFileSync(path.join(planDir, 'approval.json'), '{}');
+  // No codex/claude on PATH: the critique stops before launching any critic.
+  const PATH = [path.dirname(process.execPath), path.join(process.env.SystemRoot || 'C:\\Windows', 'System32')].join(path.delimiter);
+  const r = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'plan', 'critique', id],
+    { env: { ...process.env, PATH, Path: PATH, JEVCODE_HOME: ctlHome, JEVCODE_LOCAL_PREFLIGHT: '' }, encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /D3 규칙상/);
+  assert.equal(fs.existsSync(path.join(planDir, 'critique.json')), false);
+  assert.equal(fs.existsSync(path.join(planDir, 'approval.json')), false);
+});
+
+test('plan run refuses an executor that is the model which critiqued the plan (D3)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const crypto = await import('node:crypto');
+  const ctlHome = tmp('plan-run-d3');
+  const repo = fs.realpathSync.native(repoWith({ 'a.txt': 'v1\n' }));
+  const id = '20261225-000001-d3d3';
+  const planDir = path.join(ctlHome, 'a0', 'plans', id);
+  const taskText = 'task body\n';
+  fs.mkdirSync(planDir, { recursive: true });
+  fs.writeFileSync(path.join(planDir, 'task.md'), taskText);
+  fs.writeFileSync(path.join(planDir, 'check.json'), JSON.stringify({ id, repo, ok: true }));
+  fs.writeFileSync(path.join(planDir, 'critique.json'), JSON.stringify({ ok: true, verdict: 'pass', critic: 'claude' }));
+  const taskSha1 = crypto.createHash('sha1').update(taskText).digest('hex');
+  fs.writeFileSync(path.join(planDir, 'approval.json'), JSON.stringify({ planId: id, repo, approvedAt: '2026-12-25T00:00:00Z', taskSha1 }));
+  // Only node, git and System32 on PATH: if the D3 check ever breaks, no real agent can start.
+  const gitDir = path.dirname(execFileSync('where.exe', ['git'], { encoding: 'utf8' }).split(/\r?\n/)[0].trim());
+  const PATH = [path.dirname(process.execPath), gitDir, path.join(process.env.SystemRoot || 'C:\\Windows', 'System32')].join(path.delimiter);
+  const r = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'plan', 'run', id, '--agent', 'claude'],
+    { cwd: repo, env: { ...process.env, PATH, Path: PATH, JEVCODE_HOME: ctlHome }, encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stderr + r.stdout);
+  assert.match(r.stderr, /D3: 이 계획은 claude가 비판/);
+  assert.equal(fs.existsSync(path.join(ctlHome, 'a0', 'runs')), false);
+});
+
+test('proxy URLs with a user name stay out of the run environment unless opted in', async () => {
+  const { runEnv } = await import('../env.mjs');
+  const source = { HTTPS_PROXY: 'http://u:p@proxy:8080', http_proxy: 'http://proxy:8080', NO_PROXY: 'a@b', ALL_PROXY: 'u:p@proxy:1', Http_Proxy2: 'x' };
+  assert.deepEqual(Object.keys(runEnv(source)).sort(), ['NO_PROXY', 'http_proxy']);
+  assert.equal(runEnv({ HTTP_PROXY: 'http://u:p/w@proxy:8080' }).HTTP_PROXY, undefined);
+  assert.equal(runEnv({ ...source, JEVCODE_ENV_PASS: 'HTTPS_PROXY' }).HTTPS_PROXY, 'http://u:p@proxy:8080');
+});
+
+test('run record keeps the original command as baseTask for retries and approved plans', async () => {
+  const { runTaskFields } = await import('../plan.mjs');
+  const approval = { planId: 'p', approvedAt: '2026-12-25T00:00:00Z' };
+  assert.deepEqual(runTaskFields({ task: 'plain' }), { task: 'plain' });
+  assert.deepEqual(runTaskFields({ task: 'orig + handoff', baseTask: 'orig' }), { task: 'orig + handoff', baseTask: 'orig' });
+  // prompt.txt of an approved plan starts with the preamble, so baseTask must hold the bare task.
+  assert.deepEqual(runTaskFields({ task: 'body', planId: 'p', approval }), { task: 'body', baseTask: 'body', planId: 'p' });
+  assert.deepEqual(runTaskFields({ task: 'body + handoff', baseTask: 'body', planId: 'p', approval }), { task: 'body + handoff', baseTask: 'body', planId: 'p' });
+  assert.equal(runTaskFields({ task: 'x'.repeat(3000) }).task.length, 2000);
+});
+
+test('Codex quota fallback to Claude respects the flags and D3', async () => {
+  const { quotaFallback } = await import('../plan.mjs');
+  const base = { limit: true, agent: 'codex', claudeUsable: () => true };
+  assert.equal(quotaFallback(base), 'claude');
+  assert.equal(quotaFallback({ ...base, critic: 'codex' }), 'claude');
+  assert.equal(quotaFallback({ ...base, critic: 'claude' }), 'd3');
+  for (const off of [{ limit: false }, { agent: 'claude' }, { noFallback: true }, { agentForced: true }, { protectedChanged: true }, { claudeUsable: () => false }]) {
+    assert.equal(quotaFallback({ ...base, critic: 'claude', ...off }), null, JSON.stringify(off));
+  }
+  let looked = false;
+  quotaFallback({ ...base, limit: false, claudeUsable: () => { looked = true; return true; } });
+  assert.equal(looked, false);
 });

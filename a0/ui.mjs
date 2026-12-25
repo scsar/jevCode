@@ -54,6 +54,7 @@ function readPlanProgress(dir) {
   if (stage === 'finished') return { ...state, status: 'finished' };
   if (stage === 'failed') return { ...state, error: typeof mark.error === 'string' ? mark.error : null };
   if (Date.now() >= deadline) return { ...state, status: 'timeout' };
+  // shortcut: a reused PID after a hard crash shows 'running' until the deadline; store the process start time if that matters.
   try { process.kill(mark.pid, 0); }
   catch (e) { if (e.code !== 'EPERM') return { ...state, status: 'interrupted' }; }
   return state;
@@ -407,10 +408,13 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = '';
     req.on('data', (c) => {
+      // Drop the rest instead of destroying the socket, so the error response still reaches the client.
+      if (data === null) return;
       data += c;
-      if (data.length > 100_000) reject(new Error('body too large'));
+      if (data.length > 100_000) { data = null; reject(new Error('body too large')); }
     });
     req.on('end', () => {
+      if (data === null) return;
       try { resolve(JSON.parse(data || '{}')); } catch (e) { reject(e); }
     });
   });

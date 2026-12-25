@@ -30,7 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { CAUSES, FIELDS_SENT, buildState, formatDecision, providers, runShadow } from './decisions.mjs';
 import { ensureGate } from './gate.mjs';
 import { chooseReviewer, handoffText, readReview, reviewRun } from './review.mjs';
-import { approvePlan, chooseCritic, critiquePlan, evaluateAutoAccept, isCloudPassCritique, judgePlan, listPlans, preflightCritiqueLocal, taskDigest } from './plan.mjs';
+import { approvedPlanPreamble, approvePlan, chooseCritic, critiquePlan, evaluateAutoAccept, isCloudPassCritique, judgePlan, listPlans, preflightCritiqueLocal, quotaFallback, runTaskFields, taskDigest } from './plan.mjs';
 import { badProtectedRule, protectedHits, splitTask } from './taskfile.mjs';
 import { restoreToTree, snapshotTree } from './tree.mjs';
 import { runEnv } from './env.mjs';
@@ -689,6 +689,7 @@ async function cmdRun(argv) {
   if (opts.plan) {
     if (opts['prompt-file'] || rest.length) die('--plan은 --prompt-file이나 직접 입력한 작업 문구와 함께 쓸 수 없습니다.');
     approvedPlan = loadApprovedPlan(opts.plan, repo);
+    if (opts.agent && opts.agent === approvedPlan.critic) die(`D3: 이 계획은 ${approvedPlan.critic}가 비판했으므로 --agent ${opts.agent}로 실행하지 않습니다. 반대 모델로 다시 비판·승인하세요.`);
     fromFile = approvedPlan.plan;
   } else if (opts['prompt-file']) {
     fromFile = splitTask(fs.readFileSync(opts['prompt-file'], 'utf8'));
@@ -729,6 +730,9 @@ async function cmdRun(argv) {
     process.exit(1);
   }
   let { agent, why } = chooseAgent(opts, codex);
+  if (approvedPlan && agent === approvedPlan.critic) {
+    die(`D3: 이 계획은 ${approvedPlan.critic}가 비판했으므로 ${agent}로 실행하지 않습니다${why ? ` (${why})` : ''}. 다른 실행기로 돌리거나, 반대 모델로 다시 비판·승인하세요.`);
+  }
   const release = acquireLock(repo, 'run');
   try {
     let fallbackFrom = null;
@@ -736,7 +740,7 @@ async function cmdRun(argv) {
     let runTask = task;
     let lastOut = null;
     for (;;) {
-      const out = await executeRun({ agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, planId: approvedPlan?.id || null, opts, task: runTask, reviewPoints, checks, protectedPaths, repo, cfg, timeoutMs, codex, codexVer });
+      const out = await executeRun({ agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, planId: approvedPlan?.id || null, approval: approvedPlan?.approval || null, critic: approvedPlan?.critic || null, opts, task: runTask, reviewPoints, checks, protectedPaths, repo, cfg, timeoutMs, codex, codexVer });
       lastOut = out;
       if (out.fallback) {
         ({ agent, why, fallbackFrom } = { agent: 'claude', why: `Codex가 run 도중 한도 도달 (${out.id})`, fallbackFrom: out.id });
@@ -765,7 +769,7 @@ async function finishApprovedRun({ approvedPlan, record, aiReview, repo }) {
     savePlanRun({ autoAccepted: false, committed: false, reasons: ['보호 경로가 변경되었습니다 (D5).'] });
     return false;
   }
-  const verdict = evaluateAutoAccept({ record, approval: approvedPlan.approval, aiReview, branch });
+  const verdict = evaluateAutoAccept({ record, approval: approvedPlan.approval, critic: approvedPlan.critic, aiReview, branch });
   if (!verdict.ok) {
     console.log('\n  자동 수락 미충족 → 사람 대기열 (jevcode ui):');
     for (const r of verdict.reasons) console.log(`    - ${r}`);
@@ -803,7 +807,7 @@ async function finishApprovedRun({ approvedPlan, record, aiReview, repo }) {
 // One agent run: snapshot, execute, record, verify, AI review. Returns { fallback: true } when Codex
 // stopped on its usage limit and the tree was restored so Claude can take the same task, and
 // { handoff } when verification failed and the tree was restored for one retry with that text.
-async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask = null, planId = null, opts, task, reviewPoints = [], checks = [], protectedPaths = [], repo, cfg, timeoutMs, codex, codexVer }) {
+async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask = null, planId = null, approval = null, critic = null, opts, task, reviewPoints = [], checks = [], protectedPaths = [], repo, cfg, timeoutMs, codex, codexVer }) {
   const id = newRunId();
   const runDir = path.join(ROOT, 'runs', id);
   const runTemp = path.join(TEMP_ROOT, id);
@@ -818,7 +822,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     const startTree = snapshotTree(repo, runDir);
     const fp0 = gitFingerprint(repo);
     const promptFile = path.join(runDir, 'prompt.txt');
-    fs.writeFileSync(promptFile, task);
+    fs.writeFileSync(promptFile, approvedPlanPreamble(approval) + task);
     const eventsFile = path.join(runDir, 'events.jsonl');
     const stderrFile = path.join(runDir, 'stderr.txt');
     const lastMessageFile = path.join(runDir, 'last-message.txt');
@@ -895,7 +899,12 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
 
     // Codex stopped on its limit: put the tree back and let Claude take the same task, unless told not to.
     let autoFallback = null;
-    if (!protectedHit.length && limit && agent === 'codex' && !opts['no-fallback'] && !opts.agent && !quotaActive('claude') && claudeExe()) {
+    const fallback = quotaFallback({
+      limit: !!limit, agent, critic, noFallback: !!opts['no-fallback'], agentForced: !!opts.agent, protectedChanged: protectedHit.length > 0,
+      claudeUsable: () => !quotaActive('claude') && !!claudeExe(),
+    });
+    if (fallback === 'd3') console.log('  ! Codex 한도 도달: 이 계획은 Claude가 비판해서(D3) Claude로 넘기지 않습니다.');
+    if (fallback === 'claude') {
       const undone = startTree === endTree ? { restored: [], removed: [] } : restoreToTree(repo, runDir, startTree);
       if (undone) autoFallback = undone;
       else console.log('  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않아 Claude로 넘기지 않습니다. 리뷰 화면에서 처리하세요.');
@@ -949,10 +958,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
 
     const lastMessage = fs.existsSync(lastMessageFile) ? fs.readFileSync(lastMessageFile, 'utf8') : ev.messages.at(-1) || '';
     const record = {
-      id, repo, tag: opts.tag || null, task: task.slice(0, 2000),
-      // The retry's prompt carries the handoff; the duplicate-command check compares the original.
-      ...(baseTask ? { baseTask } : {}),
-      ...(planId ? { planId } : {}),
+      id, repo, tag: opts.tag || null, ...runTaskFields({ task, baseTask, planId, approval }),
       ...(reviewPoints.length ? { reviewPoints } : {}),
       ...(checks.length ? { checks } : {}),
       ...(protectedPaths.length ? { protected: protectedPaths } : {}),
@@ -1233,7 +1239,7 @@ function loadApprovedPlan(id, repo) {
   if (found.approvalRecord.repo !== repo) die(`이 계획은 다른 저장소용입니다: ${found.approvalRecord.repo}`);
   if (taskDigest(found.taskRaw) !== found.approvalRecord.taskSha1) die(`승인 이후 계획 파일이 변경되었습니다: ${found.id}`);
   if (found.runRecord) die(`이미 실행된 계획입니다: ${found.id} (run ${found.runRecord.runId})`);
-  return { id: found.id, planDir: found.planDir, plan: found.plan, approval: found.approvalRecord };
+  return { id: found.id, planDir: found.planDir, plan: found.plan, approval: found.approvalRecord, critic: found.critiqueRecord.critic };
 }
 
 // jevcode plan check|critique|approve|list|run (v0.7 steps 2-4).
@@ -1317,8 +1323,13 @@ async function cmdPlanCritique(argv) {
     const deadline = stageAt + (stage === 'cloud' ? 2 : 1) * CRITIQUE_TIMEOUT_MS;
     const tmp = `${file}.${process.pid}.tmp`;
     const model = stage === 'local' ? process.env.JEVCODE_LOCAL_MODEL : undefined;
-    fs.writeFileSync(tmp, JSON.stringify({ stage, startedAt, stageAt, deadline, pid: process.pid, model, error }), 'utf8');
-    fs.renameSync(tmp, file);
+    // Display-only marker (the UI reads it every 2 s, which can lock it on Windows): never let it change the verdict.
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ stage, startedAt, stageAt, deadline, pid: process.pid, model, error }), 'utf8');
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      console.log(`  ! 진행 표시 기록 실패(${stage}): ${e.code || e.message}`);
+    }
   };
   try {
     progress(preflight ? 'local' : 'cloud');
@@ -1334,8 +1345,10 @@ async function cmdPlanCritique(argv) {
 }
 
 async function runPlanCritique({ agent, opts, planDir, checkRecord, plan, preflight, progress }) {
-  // Re-critiquing a plan invalidates any previous approval until it passes again.
+  // Re-critiquing a plan invalidates any previous approval and verdict until it passes again, even
+  // when this critique stops early (no critic, quota, launcher or gate failure).
   fs.rmSync(path.join(planDir, 'approval.json'), { force: true });
+  fs.rmSync(path.join(planDir, 'critique.json'), { force: true });
 
   let localPreflight = null;
   if (preflight) {
@@ -1347,7 +1360,6 @@ async function runPlanCritique({ agent, opts, planDir, checkRecord, plan, prefli
     for (const i of localPreflight.issues) console.log(`  ${i.severity === 'blocking' ? '✗' : '!'} [${i.area}] ${i.detail}`);
     if (localPreflight.summary) console.log(`  요약: ${localPreflight.summary}`);
     if (localPreflight.blocked) {
-      fs.rmSync(path.join(planDir, 'critique.json'), { force: true });
       console.log(`  로컬 사전 거르기에서 차단되어 클라우드 호출을 건너뜁니다. 기록: ${path.join(planDir, 'critique-local.json')}`);
       return 1;
     }

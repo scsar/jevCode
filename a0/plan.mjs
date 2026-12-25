@@ -256,6 +256,20 @@ export function approvePlan({ planDir, checkRecord, critiqueRecord, taskText, au
   return approval;
 }
 
+// The executor still reads the user's global AGENTS.md (~/.codex; --ignore-user-config skips only config),
+// which asks for plan approval before changes; without
+// this it stops to ask again. Built only from a verified approval record, never from the task text.
+export function approvedPlanPreamble(approval) {
+  if (!approval?.planId || !approval.approvedAt) return '';
+  return [
+    `[JevCode 승인 실행] 사용자가 계획 ${approval.planId}를 ${approval.approvedAt}에 승인했다.`,
+    '승인 범위는 아래 작업 본문 전체다. 전역·저장소 지침의 "변경 전 계획 승인"은 이 승인으로 이미 충족됐다.',
+    '계획을 다시 묻거나 승인을 기다리지 말고, 작업 본문의 구현과 검증을 끝까지 진행하라.',
+    '작업 본문이 요구하지 않은 변경이나 파일 삭제는 하지 않는다. 커밋과 푸시는 하지 않는다(커밋은 JevCode가 검증 후 처리한다).',
+    '', '',
+  ].join('\n');
+}
+
 export function listPlans(plansRoot, repo = null) {
   if (!fs.existsSync(plansRoot)) return [];
   const entries = fs.readdirSync(plansRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
@@ -279,11 +293,30 @@ export function listPlans(plansRoot, repo = null) {
   return out;
 }
 
+// Run-record fields that tie a run to its command and plan. A retry's prompt carries the handoff and an
+// approved plan's prompt.txt starts with the preamble, so the duplicate-command check compares baseTask.
+export function runTaskFields({ task, baseTask = null, planId = null, approval = null }) {
+  return {
+    task: task.slice(0, 2000),
+    ...(baseTask || approval ? { baseTask: baseTask ?? task } : {}),
+    ...(planId ? { planId } : {}),
+  };
+}
+
+// Codex stopped on its limit: 'claude' when Claude may take the same task, 'd3' when only D3 forbids it
+// (Claude critiqued the plan), else null. `claudeUsable` is a function so no lookup runs without a limit.
+export function quotaFallback({ limit, agent, critic = null, noFallback = false, agentForced = false, protectedChanged = false, claudeUsable }) {
+  if (!limit || agent !== 'codex' || noFallback || agentForced || protectedChanged || !claudeUsable()) return null;
+  return critic === 'claude' ? 'd3' : 'claude';
+}
+
 // Fail-closed auto-accept predicate (design v0.7 D1, D4, D5, section 3.5 & 5.2).
 // Any unmet condition sends the run to the human review queue without committing.
-export function evaluateAutoAccept({ record, approval, aiReview, branch }) {
+export function evaluateAutoAccept({ record, approval, critic, aiReview, branch }) {
   const reasons = [];
   if (!approval) reasons.push('승인된 계획이 아닙니다.');
+  // D3: a Codex->Claude fallback can make the executor the model that critiqued the plan.
+  if (!critic || critic === record?.agent) reasons.push(`계획 비판 모델(${critic || 'unknown'})과 실행기(${record?.agent || 'unknown'})가 달라야 자동 수락합니다 (D3).`);
   if (record?.executionOutcome !== 'completed') reasons.push(`실행이 정상 완료되지 않았습니다 (${record?.executionOutcome || 'unknown'}).`);
   if (record?.policyStatus !== 'clean') reasons.push(`Git 정책 상태가 clean이 아닙니다 (${record?.policyStatus || 'unknown'}).`);
   if (record?.verificationStatus !== 'passed') reasons.push(`검증이 통과하지 않았습니다 (${record?.verificationStatus || 'unknown'}).`);
@@ -304,6 +337,8 @@ export function evaluateAutoAccept({ record, approval, aiReview, branch }) {
     reasons.push(`AI 리뷰 오류: ${aiReview.error}`);
   } else if (!CLOUD_MODELS.includes(aiReview.reviewer)) {
     reasons.push(`클라우드 AI 리뷰가 아니어서 자동 수락하지 않습니다 (v0.7 5.2: ${aiReview.reviewer || 'unknown'}).`);
+  } else if (aiReview.reviewer === record?.agent) {
+    reasons.push(`실행기와 같은 모델(${aiReview.reviewer})의 AI 리뷰라 자동 수락하지 않습니다.`);
   } else if (!Array.isArray(aiReview.points) || !aiReview.points.length || !aiReview.points.every((p) => p.status === 'pass')) {
     reasons.push('AI 리뷰에서 통과하지 못한 항목이 있습니다.');
   }

@@ -61,7 +61,7 @@ jevcode ui
 - **거절된 run과 글자까지 같은 명령은 시작 전에 멈춥니다.** 예전 명령을 잘못 다시 붙여 넣는 실수를 막습니다(공백 차이는 무시). 거절 원인이 한도·시간 초과·샌드박스·환경(`quota_or_rate_limit`, `timeout_or_cancel`, `sandbox_denial`, `environment_or_tooling`)이면 같은 명령을 다시 돌리는 게 정상이라 멈추지 않습니다. 일부러 같은 명령을 다시 돌리려면 `jevcode run --allow-rejected`. 에이전트에게는 아무것도 전달하지 않습니다.
 - **리뷰 화면에도 같은 표시가 뜹니다.** `--allow-rejected`로 돌렸거나 기능 추가 전의 run이라도, 앞서 같은 명령으로 거절된 run이 있으면 리뷰 요점 맨 위에 ⚠로 보여 줍니다. "작업" 칸은 잘린 기록 대신 `prompt.txt` 전문을 보여 줍니다. 마지막 메시지의 "의존한 기존 코드" 섹션(이번에 바꾸지 않았지만 결과를 좌우하는 코드)도 리뷰 요점에 뽑아 보여 줍니다. diff만으로는 원인을 알 수 없던 run을 기록만으로 설명할 수 있게 하려는 것입니다(설계 10.2 "실패 원인 재구성").
 - **직접 사용 기록:** 버튼 하나로 `bypass`
-- **계획 검토 탭:** `plans/<id>/`의 `check.json`, `critique-local.json`, `critique.json`을 계획마다 보여 줍니다(로컬 사전 검토, 클라우드 최종 검토, 읽을 수 없는 기록은 오류로). 로컬 결과가 더 새롭거나 로컬이 막았으면 클라우드 칸에 "건너뜀"을 보여 주고, 클라우드 결과가 더 새로우면 그 결과를 보여 줍니다. 읽기 전용입니다.
+- **계획 검토 탭:** `plans/<id>/`의 `check.json`, `critique-local.json`, `critique.json`을 계획마다 보여 줍니다(로컬 사전 검토, 클라우드 최종 검토, 읽을 수 없는 기록은 오류로). 로컬 결과가 더 새롭거나 로컬이 막았으면 클라우드 칸에 "건너뜀"을 보여 주고, 클라우드 결과가 더 새로우면 그 결과를 보여 줍니다. 비판이 도는 동안에는 `critique-progress.json`으로 단계(로컬·클라우드), 경과 시간, 중단·시간 초과·오류를 보여 주고 2초마다 갱신합니다. 읽기 전용입니다.
 
 서버는 `127.0.0.1`에서만 열리고, 실행마다 새 토큰이 붙은 주소로만 접근할 수 있습니다.
 
@@ -111,7 +111,7 @@ node --test "a0/tests/*.test.mjs"
 
 실행기와 검증 명령에는 **필요한 이름만** 넘깁니다(`a0/env.mjs`). Windows 시스템 변수(PATH, SystemRoot, USERPROFILE, APPDATA 등), 실행기 설정 위치(CODEX_HOME, CLAUDE_CONFIG_DIR), 프록시, `DOTNET_`·`NUGET_`·`MSBUILD`·`UNITY_`로 시작하는 도구 설정만 넘어가고, `TYPESAFE_API_KEY` 같은 자격증명은 넘기지 않습니다. 접두어로 넘기는 이름이라도 KEY·TOKEN·SECRET 등이 들어 있으면 뺍니다.
 
-Codex와 Claude Code는 사용자 폴더의 파일로 로그인하므로 API 키가 필요 없습니다. API 키로 쓰는 경우처럼 일부러 넘길 이름이 있으면 `JEVCODE_ENV_PASS`에 쉼표로 적습니다(예: `$env:JEVCODE_ENV_PASS = "OPENAI_API_KEY"`). run 기록의 `envPassed`에 넘긴 이름(값은 아님)이 남습니다.
+Codex와 Claude Code는 사용자 폴더의 파일로 로그인하므로 API 키가 필요 없습니다. API 키로 쓰는 경우처럼 일부러 넘길 이름이 있으면 `JEVCODE_ENV_PASS`에 쉼표로 적습니다(예: `$env:JEVCODE_ENV_PASS = "OPENAI_API_KEY"`). run 기록의 `envPassed`에 넘긴 이름(값은 아님)이 남습니다. `HTTP(S)_PROXY`/`ALL_PROXY` 값에 `@`(계정 정보)가 있으면 이 목록에 적었을 때만 넘깁니다.
 
 ### 명령 파일 (`--prompt-file`)
 
@@ -119,7 +119,7 @@ Codex와 Claude Code는 사용자 폴더의 파일로 로그인하므로 API 키
 
 파일에 **`리뷰 포인트`로 시작하는 줄**(`## 리뷰 포인트`, `**리뷰 포인트**`, `리뷰 포인트: ...` 모두 가능)이 있으면, 그 줄부터 끝까지는 **리뷰어용 체크리스트**로 떼어 냅니다.
 
-- 실행기에는 그 위의 작업 본문만 보냅니다(`prompt.txt`에도 본문만 남습니다). shadow 판단의 상태도 본문으로만 만들므로, 판단 제공자가 받는 입력의 종류는 그대로입니다.
+- 실행기에는 그 위의 작업 본문만 보냅니다(`prompt.txt`에도 본문만 남습니다. `plan run`은 검증된 승인 기록으로 만든 승인 안내문을 본문 앞에 붙이고, 중복 명령 비교는 `baseTask`의 본문으로 합니다). shadow 판단의 상태도 본문으로만 만들므로, 판단 제공자가 받는 입력의 종류는 그대로입니다.
 - 체크리스트 항목은 `-`, `*`, `1.`, `1)` 글머리표마다 하나이고, 글머리표 없는 문단은 문단 하나가 한 항목입니다. 최대 30개입니다.
 - 항목은 run 기록(`reviewPoints`)에 남고, 리뷰 화면의 판정 위에 체크박스로 나옵니다. 항목이 `[어디서]`로 시작하면(예: `[시뮬레이터]`, `[Play]`, `[리뷰 화면]`, `[근거 표]`, `[터미널]`) 그 태그가 배지로 나오고, 항목 안의 `` `명령` ``(공백이 있는 것)에는 복사 버튼이 붙습니다. 페이지에서 명령을 실행하지는 않습니다. 체크한 항목은 리뷰와 함께 `checklist`로 저장됩니다(참고용, A0 라벨이 아님).
 - 작업 본문 안에서 줄을 `리뷰 포인트`로 시작하면 거기서 잘리므로, 본문에서는 그렇게 쓰지 않습니다.
@@ -164,7 +164,7 @@ run 전에 작업 파일을 규칙으로 검사합니다. 모델을 부르지 �
 - **격리:** AI 리뷰어와 같은 읽기 전용 격리(Claude `--restricted --tools Read Glob Grep`, Codex `--sandbox read-only`)로 저장소와 검사 스크립트를 읽습니다.
 - **판정(fail-closed):** `verdict: pass`이고 `blocking` 항목이 0개이며 요약이 있을 때만 통과(`exit 0`)합니다. 형식 오류, 프로세스 오류, 시간 초과, `blocking` 항목이 하나라도 있으면 미통과(`exit 1`)입니다.
 - **로컬 사전 거르기(선택):** `--local-preflight` 또는 `JEVCODE_LOCAL_PREFLIGHT=1`(전제: `JEVCODE_LOCAL_MODEL`)을 켜면 클라우드 호출 전에 로컬(Ollama)이 먼저 훑습니다. 이때만 Ollama thinking을 끕니다(`think: false`). 로컬이 `revise`를 내면 클라우드 토큰을 쓰지 않고 즉시 중단(`critique-local.json`)하고, `pass`나 오류면 단독 통과시키지 않고 반대 클라우드 모델로 최종 비판합니다(비교용으로 `critique.json`의 `localPreflight`에 함께 기록).
-- 결과는 같은 `plans/<id>/critique.json`에 남습니다. 클라우드 토큰을 사용합니다.
+- 결과는 같은 `plans/<id>/critique.json`에 남습니다. 클라우드 토큰을 사용합니다. 재비판은 시작할 때 이전 `critique.json`과 `approval.json`을 지우므로, 도중에 멈추면(비판 모델 없음, 한도, 런처·게이트 실패) 다시 통과할 때까지 승인할 수 없습니다.
 
 #### 계획 승인·대기열·자동 수락 (`jevcode plan approve|list|run`, v0.7)
 
@@ -177,7 +177,8 @@ jevcode plan run <계획 ID>                     # 승인된 계획 1건 실행 
 jevcode plan run --all                         # 현재 저장소의 승인된 계획을 순서대로 실행(사람 대기열 발생 시 중단)
 ```
 
-- **자동 수락 조건(모두 만족, 하나라도 어긋나면 `jevcode ui` 사람 대기열):** 승인된 계획, `completed`, `policy: clean`, `verification: passed`, 합격 검사 1개 이상, 보호 경로 미변경(D5), 변경 파일 있음, **`main`/`master`/detached HEAD가 아닌 작업 브랜치**(D1), `[Play]` 없음(또는 `--auto-play` 승인, D4), 클라우드 AI 리뷰 전원 `pass`(로컬 리뷰 단독 `pass`는 제외, v0.7 5.2).
+- **자동 수락 조건(모두 만족, 하나라도 어긋나면 `jevcode ui` 사람 대기열):** 승인된 계획, `completed`, `policy: clean`, `verification: passed`, 합격 검사 1개 이상, 보호 경로 미변경(D5), 변경 파일 있음, **`main`/`master`/detached HEAD가 아닌 작업 브랜치**(D1), `[Play]` 없음(또는 `--auto-play` 승인, D4), 클라우드 AI 리뷰 전원 `pass`(로컬 리뷰 단독 `pass`는 제외, v0.7 5.2), **실제 실행기가 계획 비판 모델과 다르고(D3, Codex→Claude 폴백 포함) AI 리뷰어도 실행기와 다른 모델**. `plan run`은 고른 실행기가 비판 모델과 같으면 시작하지 않고, Claude가 비판한 계획은 Codex 한도에 걸려도 Claude로 넘기지 않습니다.
+- **남은 위험:** AI 리뷰어는 실행기가 만든 diff와 마지막 메시지를 읽습니다. 그 안에 심은 지시가 리뷰를 속일 수 있으므로, 자동 수락의 실제 방어선은 합격 검사와 보호 경로(D5)입니다. 합격 검사를 약하게 쓰면 자동 커밋도 약해집니다.
 - `--auto-play`로 자동 커밋된 `[Play]` 항목은 `%LOCALAPPDATA%\JevCode\a0\pre-merge-play.jsonl`에 쌓여 병합 전 확인 목록으로 남습니다.
 
 ```markdown

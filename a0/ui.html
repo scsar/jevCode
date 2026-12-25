@@ -218,7 +218,8 @@ async function loadPlanReviews() {
   const load = ++planLoad;
   const list = document.getElementById('planItems');
   const detail = document.getElementById('planDetail');
-  detail.setAttribute('aria-busy', 'true');
+  // Only the first load (or one after an error) is busy; the 2 s poll stays silent for screen readers.
+  if (lastPlansJson == null) detail.setAttribute('aria-busy', 'true');
   try {
     const plans = await api('/api/plan-reviews');
     if (load !== planLoad) return;
