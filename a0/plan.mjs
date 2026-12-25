@@ -303,11 +303,17 @@ export function runTaskFields({ task, baseTask = null, planId = null, approval =
   };
 }
 
-// Codex stopped on its limit: 'claude' when Claude may take the same task, 'd3' when only D3 forbids it
-// (Claude critiqued the plan), else null. `claudeUsable` is a function so no lookup runs without a limit.
-export function quotaFallback({ limit, agent, critic = null, noFallback = false, agentForced = false, protectedChanged = false, claudeUsable }) {
-  if (!limit || agent !== 'codex' || noFallback || agentForced || protectedChanged || !claudeUsable()) return null;
-  return critic === 'claude' ? 'd3' : 'claude';
+// A run stopped on a usage limit: 'claude' when Claude may take the same task; for an approved plan
+// otherwise 'd3' (only D3 forbids Claude) or 'revert', so the tree is restored and the plan stays approved
+// for a rerun; null leaves the run for review. `claudeUsable` is a function so no lookup runs without a limit.
+// The plan revert needs a clean stop: the agent exited ('failed', not a timeout or live processes) and Git
+// state is untouched, since the revert restores only the working tree.
+export function quotaFallback({ limit, agent, critic = null, planRun = false, cleanStop = false, noFallback = false, agentForced = false, protectedChanged = false, claudeUsable }) {
+  if (!limit || protectedChanged) return null;
+  const claudeCanTake = agent === 'codex' && !noFallback && !agentForced && claudeUsable();
+  if (claudeCanTake && critic !== 'claude') return 'claude';
+  if (!planRun || !cleanStop) return null;
+  return claudeCanTake ? 'd3' : 'revert';
 }
 
 // Fail-closed auto-accept predicate (design v0.7 D1, D4, D5, section 3.5 & 5.2).

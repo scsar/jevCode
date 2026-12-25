@@ -849,11 +849,24 @@ test('Codex quota fallback to Claude respects the flags and D3', async () => {
   const base = { limit: true, agent: 'codex', claudeUsable: () => true };
   assert.equal(quotaFallback(base), 'claude');
   assert.equal(quotaFallback({ ...base, critic: 'codex' }), 'claude');
-  assert.equal(quotaFallback({ ...base, critic: 'claude' }), 'd3');
+  assert.equal(quotaFallback({ ...base, critic: 'claude' }), null);
   for (const off of [{ limit: false }, { agent: 'claude' }, { noFallback: true }, { agentForced: true }, { protectedChanged: true }, { claudeUsable: () => false }]) {
     assert.equal(quotaFallback({ ...base, critic: 'claude', ...off }), null, JSON.stringify(off));
   }
   let looked = false;
   quotaFallback({ ...base, limit: false, claudeUsable: () => { looked = true; return true; } });
   assert.equal(looked, false);
+  // An approved plan that Claude cannot take is reverted and kept approved, never left half done.
+  const plan = { ...base, planRun: true, cleanStop: true };
+  assert.equal(quotaFallback(plan), 'claude');
+  assert.equal(quotaFallback({ ...plan, critic: 'claude' }), 'd3');
+  for (const off of [{ agent: 'claude' }, { noFallback: true }, { agentForced: true }, { claudeUsable: () => false }]) {
+    assert.equal(quotaFallback({ ...plan, critic: 'claude', ...off }), 'revert', JSON.stringify(off));
+  }
+  assert.equal(quotaFallback({ ...plan, limit: false }), null);
+  // D5 wins: a protected-path change is rejected and reviewed, not reverted as a quota stop.
+  assert.equal(quotaFallback({ ...plan, protectedChanged: true }), null);
+  // Timeout, live processes or changed Git state: never auto-revert, leave it for review.
+  assert.equal(quotaFallback({ ...plan, critic: 'claude', cleanStop: false }), null);
+  assert.equal(quotaFallback({ ...plan, cleanStop: false }), 'claude');
 });

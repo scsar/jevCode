@@ -752,7 +752,7 @@ async function cmdRun(argv) {
       }
     }
     let autoCommitted = false;
-    if (approvedPlan && lastOut?.record) {
+    if (approvedPlan && lastOut?.record && !lastOut.quotaStop) {
       autoCommitted = await finishApprovedRun({ approvedPlan, record: lastOut.record, aiReview: lastOut.aiReview, repo });
     }
     return { id: lastOut?.id || null, autoCommitted };
@@ -897,24 +897,30 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     if (protectedHit.length) rejectProtected();
     const verifyCommands = [...cfg.verify, ...checks];
 
-    // Codex stopped on its limit: put the tree back and let Claude take the same task, unless told not to.
+    // Stopped on a usage limit: put the tree back and let Claude take the same task, unless told not to;
+    // an approved plan that Claude cannot take is put back too and stays approved for a rerun.
     let autoFallback = null;
+    let quotaStop = null;
     const fallback = quotaFallback({
-      limit: !!limit, agent, critic, noFallback: !!opts['no-fallback'], agentForced: !!opts.agent, protectedChanged: protectedHit.length > 0,
+      limit: !!limit, agent, critic, planRun: !!planId, cleanStop: executionOutcome === 'failed' && policyStatus === 'clean', noFallback: !!opts['no-fallback'], agentForced: !!opts.agent, protectedChanged: protectedHit.length > 0,
       claudeUsable: () => !quotaActive('claude') && !!claudeExe(),
     });
     if (fallback === 'd3') console.log('  ! Codex 한도 도달: 이 계획은 Claude가 비판해서(D3) Claude로 넘기지 않습니다.');
-    if (fallback === 'claude') {
-      const undone = startTree === endTree ? { restored: [], removed: [] } : restoreToTree(repo, runDir, startTree);
-      if (undone) autoFallback = undone;
-      else console.log('  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않아 Claude로 넘기지 않습니다. 리뷰 화면에서 처리하세요.');
+    if (fallback) {
+      let undone = null;
+      // A thrown restore (e.g. a locked file) must take the failure path below, not skip the run record.
+      try { undone = startTree === endTree ? { restored: [], removed: [] } : restoreToTree(repo, runDir, startTree); }
+      catch (e) { console.log(`  ! 되돌리기 오류: ${e.code || e.message}`); }
+      if (undone && fallback === 'claude') autoFallback = undone;
+      else if (undone) quotaStop = undone;
+      else console.log(`  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않아 ${fallback === 'claude' ? 'Claude로 넘기지 않습니다' : '계획은 실행된 것으로 남습니다'}. 리뷰 화면에서 처리하세요.`);
     }
 
     const tVerify = Date.now();
     let verification = [];
     let verificationStatus = 'skipped';
     let verifiedTreeChanged = false;
-    if (!autoFallback && !protectedHit.length && verifyCommands.length && !cancelled && executionOutcome !== 'unknown') {
+    if (!autoFallback && !quotaStop && !protectedHit.length && verifyCommands.length && !cancelled && executionOutcome !== 'unknown') {
       console.log(`  verifying (${verifyCommands.length} command${verifyCommands.length > 1 ? 's' : ''})...`);
       // Without the sandbox the agent's code would run unprotected on the host: fail closed.
       verification = codex
@@ -933,7 +939,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     }
     // Host-side Unity check after the sandboxed commands. It may make Unity write .meta files, which
     // the user commits separately, so it runs after the tree-change check above.
-    if (!autoFallback && !protectedHit.length && cfg.unity && !cancelled && executionOutcome !== 'unknown') {
+    if (!autoFallback && !quotaStop && !protectedHit.length && cfg.unity && !cancelled && executionOutcome !== 'unknown') {
       console.log('  unity check (host: recompile + console)...');
       verification.push(await unityCheck({ repo, runDir, index: verification.length }));
       verificationStatus = verification.every((v) => v.status === 'passed') ? 'passed'
@@ -980,6 +986,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
       ...(limit ? { usageLimitUntil: limit.until } : {}),
       ...(ev.rateLimitWarnings ? { rateLimitWarnings: ev.rateLimitWarnings } : {}),
       ...(autoFallback ? { autoFallback: 'claude' } : {}),
+      ...(quotaStop ? { quotaStop: true } : {}),
       ...(autoRetry ? { autoRetry: true } : {}),
       verification: verification.map(({ tail, ...v }) => v), verifiedTreeChanged,
       launcher: state && { terminatedBy: state.terminatedBy, activeProcesses: state.activeProcesses, mainExitCode: state.mainExitCode },
@@ -1002,6 +1009,14 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
       appendJsonl(REVERTS, { runId: id, restored: autoFallback.restored, removed: autoFallback.removed,
         ...(autoFallback.backup ? { backup: autoFallback.backup } : {}), at, source: 'auto' });
       console.log(`\n  → 변경 ${autoFallback.restored.length + autoFallback.removed.length}개를 되돌렸습니다. 같은 명령을 Claude로 다시 실행합니다.\n`);
+    }
+    if (quotaStop) {
+      const at = new Date().toISOString();
+      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'quota_or_rate_limit',
+        reason: `${agent} 사용 한도로 중단. 변경을 자동으로 되돌리고 계획 ${planId} 승인은 유지함`, source: 'auto', at });
+      appendJsonl(REVERTS, { runId: id, restored: quotaStop.restored, removed: quotaStop.removed,
+        ...(quotaStop.backup ? { backup: quotaStop.backup } : {}), at, source: 'auto' });
+      console.log(`\n  → 변경 ${quotaStop.restored.length + quotaStop.removed.length}개를 되돌렸습니다. 계획 ${planId}는 승인 상태로 남습니다. 한도가 풀리면 jevcode plan run ${planId}${agent === 'claude' ? ' --agent claude' : ''}로 다시 실행하세요.\n`);
     }
     // D5 holds even when the revert failed: the run is rejected either way, never left to be accepted.
     if (protectedHit.length) {
@@ -1032,6 +1047,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
         + ` 이 run은 나중에 jevcode decide ${id} --provider jev로 채울 수 있습니다.`);
     }
 
+    if (quotaStop) return { id, fallback: false, quotaStop: true, record, aiReview: null };
     if (autoFallback || autoRetry) return { id, fallback: !!autoFallback, ...(autoRetry ? { handoff: handoffText(verification) } : {}), record, aiReview: null };
     let aiReviewResult = null;
     if (executionOutcome !== 'cancelled' && executionOutcome !== 'unknown' && !protectedHit.length) {

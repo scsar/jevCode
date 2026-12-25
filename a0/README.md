@@ -261,6 +261,7 @@ Codex 사용 한도가 걸리면 같은 명령을 Claude Code(`claude -p`)로 �
 
 - **시작 전:** 마지막으로 기록된 Codex 한도가 아직 풀리지 않았으면(`quota.json`) 처음부터 Claude로 시작합니다. 출력에 `agent: claude ← Codex 한도 21:53까지`처럼 표시됩니다.
 - **작업 도중:** Codex가 한도 메시지와 함께 멈추면 반쯤 된 변경을 run 전 상태로 자동으로 되돌리고, 같은 명령을 Claude로 이어서 실행합니다. 끊긴 run은 **자동 거절**(`quota_or_rate_limit`, `source: auto`)과 자동 되돌리기로 기록되고, 새 run에는 `fallbackFrom`이 붙습니다. 되돌린 뒤 작업 트리가 run 전과 다르면 넘기지 않고 멈춥니다.
+- **승인된 계획이 Claude로 넘어가지 못할 때**(D3, `--no-fallback`, `--agent` 지정, Claude도 한도·없음, Claude 실행기 한도): 실행기가 스스로 끝났고(시간 초과·남은 프로세스 없음) Git 상태(HEAD·ref·index·config)가 그대로일 때만 반쯤 된 변경을 되돌리고 자동 거절로 기록한 뒤, 검증과 `run.json` 기록을 건너뜁니다. 계획은 승인 상태로 남으므로 한도가 풀리면 같은 `jevcode plan run <계획 ID>`로 다시 실행합니다(Claude 실행기였으면 `--agent claude`, `plan run --all`은 여기서 멈춤). 그 조건이 아니거나 되돌리기에 실패하면 계획은 실행된 것으로 남고 리뷰 화면에서 처리합니다. 일반 `jevcode run`은 전처럼 변경을 남겨 리뷰 화면에서 처리합니다.
 - **한도가 풀리는 시각:** Codex 메시지의 "try again at 9:53 PM"을 읽습니다. 못 읽으면 1시간 뒤로 둡니다. Claude는 `rate_limit_event`의 `resetsAt`을 씁니다. 둘 다 한도 상태면 시작하지 않습니다.
 - **Claude run의 격리는 Codex보다 약합니다.** Windows에서는 Claude에 OS 샌드박스가 없습니다. 그래서 **실행 도구를 전혀 주지 않습니다.** `--restricted --tools Read Edit Write Glob Grep`(셸·웹 없음, 사용자·프로젝트 설정 무시, 파일 도구는 작업 폴더로 제한), `--strict-mcp-config`, `--no-session-persistence`, `--disable-slash-commands`, 자동 메모리 끔. 에이전트가 작업 중에 테스트를 돌릴 수 없고, 검증은 run이 끝난 뒤 jevcode가 Codex 샌드박스(한도와 무관)에서 한 번 합니다.
 - **옵션:** `--agent codex|claude`로 강제(강제하면 자동 전환 안 함), `--no-fallback`으로 도중 전환 끄기, `--claude-model <모델>` 또는 환경 변수 `JEVCODE_CLAUDE_MODEL`(없으면 Claude Code 기본 모델).
