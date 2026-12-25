@@ -114,14 +114,28 @@ export function parseReviewerOutput(reviewer, { stdout, lastMessage }) {
   return { raw: JSON.parse(lastMessage), usage: null };
 }
 
-export async function askLocal(prompt, { schema = SCHEMA, model = process.env.JEVCODE_LOCAL_MODEL, url = process.env.JEVCODE_LOCAL_URL || 'http://127.0.0.1:11434', think } = {}) {
+export async function askLocal(prompt, {
+  schema = SCHEMA, model = process.env.JEVCODE_LOCAL_MODEL,
+  url = process.env.JEVCODE_LOCAL_URL || 'http://127.0.0.1:11434', think, retryContextLength,
+} = {}) {
   if (!model) throw new Error('JEVCODE_LOCAL_MODEL이 없습니다');
-  const res = await fetch(`${url}/api/chat`, {
+  const signal = AbortSignal.timeout(10 * 60_000);
+  const request = (numCtx) => fetch(`${url}/api/chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, stream: false, format: schema, think, options: { temperature: 0 }, messages: [{ role: 'user', content: prompt }] }),
-    signal: AbortSignal.timeout(10 * 60_000),
+    body: JSON.stringify({
+      model, stream: false, format: schema, think, options: { temperature: 0, num_ctx: numCtx },
+      messages: [{ role: 'user', content: prompt }],
+    }),
+    signal,
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  let res = await request();
+  if (!res.ok) {
+    const error = await res.text();
+    const overflow = res.status === 400 && error.includes('the prompt is longer than the context length');
+    if (!retryContextLength || !overflow) throw new Error(`HTTP ${res.status}: ${error.slice(0, 300)}`);
+    res = await request(retryContextLength);
+    if (!res.ok) throw new Error(`HTTP ${res.status} (num_ctx=${retryContextLength}): ${(await res.text()).slice(0, 300)}`);
+  }
   const body = await res.json();
   return { raw: JSON.parse(body.message?.content || 'null'), usage: { input: body.prompt_eval_count ?? null, output: body.eval_count ?? null }, model };
 }

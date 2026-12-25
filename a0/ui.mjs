@@ -42,7 +42,24 @@ function readPlanRecord(dir, name) {
   }
 }
 
-export function listPlanReviews(plansDir = FILES.plans) {
+function readPlanProgress(dir) {
+  const mark = readPlanRecord(dir, 'critique-progress.json');
+  if (!mark || !['local', 'cloud', 'finished', 'failed'].includes(mark.stage)
+    || !Number.isFinite(new Date(mark.startedAt).getTime()) || typeof mark.startedAt !== 'number'
+    || !Number.isFinite(mark.stageAt) || !Number.isFinite(mark.deadline)
+    || !Number.isInteger(mark.pid) || mark.pid < 1) return null;
+  const { stage, startedAt, stageAt, deadline } = mark;
+  const state = { stage, startedAt, stageAt, status: stage === 'failed' ? 'error' : 'running' };
+  if (stage === 'local' && typeof mark.model === 'string') state.model = mark.model;
+  if (stage === 'finished') return { ...state, status: 'finished' };
+  if (stage === 'failed') return { ...state, error: typeof mark.error === 'string' ? mark.error : null };
+  if (Date.now() >= deadline) return { ...state, status: 'timeout' };
+  try { process.kill(mark.pid, 0); }
+  catch (e) { if (e.code !== 'EPERM') return { ...state, status: 'interrupted' }; }
+  return state;
+}
+
+export function listPlanReviews(plansDir = FILES.plans, { includeProgress = false } = {}) {
   if (!fs.existsSync(plansDir)) return [];
   const plans = [];
   for (const entry of fs.readdirSync(plansDir, { withFileTypes: true })) {
@@ -52,12 +69,21 @@ export function listPlanReviews(plansDir = FILES.plans) {
     if (!check) continue;
     let cloud = readPlanRecord(dir, 'critique.json');
     const localFile = readPlanRecord(dir, 'critique-local.json');
-    const local = (localFile?.unreadable ? null : localFile) || cloud?.localPreflight || localFile || null;
+    let local = (localFile?.unreadable ? null : localFile) || cloud?.localPreflight || localFile || null;
     // A new local result supersedes the cloud record from an earlier critique of the same plan.
     if (local?.at && cloud?.at && local.at > cloud.at) cloud = null;
+    let progress = includeProgress ? readPlanProgress(dir) : null;
+    // A critique from an older CLI may already have finished after this marker was written.
+    if (progress && [local?.at, cloud?.at].some((at) => Date.parse(at) > progress.stageAt && progress.status !== 'running')) progress = null;
+    if (progress) {
+      if (!(Date.parse(local?.at) >= progress.startedAt)) local = null;
+      if (!(Date.parse(cloud?.at) >= progress.startedAt)) cloud = null;
+      if ((progress.stage === 'cloud' && cloud) || (progress.stage === 'local' && local?.blocked)) progress = { ...progress, status: 'finished' };
+    }
     plans.push({ id: entry.name, title: typeof check.file === 'string' ? path.basename(check.file) || entry.name : entry.name,
-      repo: typeof check.repo === 'string' ? path.basename(check.repo) : '', at: cloud?.at || local?.at || check.at || null,
-      checkError: check.error || null, local, cloud });
+      repo: typeof check.repo === 'string' ? path.basename(check.repo) : '',
+      at: cloud?.at || local?.at || (progress && new Date(progress.startedAt).toISOString()) || check.at || null,
+      checkError: check.error || null, local, cloud, ...(includeProgress ? { progress } : {}) });
   }
   return plans.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || b.id.localeCompare(a.id));
 }
@@ -408,7 +434,7 @@ export async function start() {
       const parts = url.pathname.split('/').filter(Boolean);
       if (req.method === 'GET' && url.pathname === '/api/meta') return send(res, 200, { causes: CAUSES, causeText: QUESTIONS.failure_cause.criteria });
       if (req.method === 'GET' && url.pathname === '/api/runs') return send(res, 200, listRuns());
-      if (req.method === 'GET' && url.pathname === '/api/plan-reviews') return send(res, 200, listPlanReviews());
+      if (req.method === 'GET' && url.pathname === '/api/plan-reviews') return send(res, 200, listPlanReviews(FILES.plans, { includeProgress: true }));
       const findRun = (id) => readJsonl(FILES.runs).find((r) => r.id === id);
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'runs' && parts[3] === 'commit-check') {
         const run = findRun(parts[2]);

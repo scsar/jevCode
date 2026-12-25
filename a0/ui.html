@@ -167,13 +167,32 @@ let current = null;
 let view = 'runs';
 let selectedPlan = null;
 let planLoad = 0;
+let planPoll;
+let lastPlansJson;
 
 function planBadge(record, side) {
   if (!record) return '';
+  if (typeof record.error === 'string' && /timeout|timed out/i.test(record.error)) return badge([`${side} 검토 시간 초과`, 'b-warn']);
   if (record.error || record.verdict === 'unknown') return badge([`${side} 검토 오류`, 'b-warn']);
   if (record.blocked) return badge([`${side} 차단`, 'b-bad']);
   if (record.verdict === 'pass') return badge([`${side} 통과`, 'b-ok']);
   return badge([`${side} 수정 필요`, 'b-warn']);
+}
+
+function planProgressMarkup(progress) {
+  if (!progress || progress.status === 'finished') return '';
+  if (progress.status === 'running') {
+    const name = progress.stage === 'local' ? progress.model || '로컬 모델' : '클라우드';
+    return `${badge([`${name} 검토 중`, 'b-warn'])} <span class="hint" aria-live="off" data-review-since="${esc(progress.stageAt)}"></span>`;
+  }
+  const label = { error: '검토 오류', interrupted: '검토 중단', timeout: '검토 시간 초과' }[progress.status];
+  return label ? badge([label, 'b-warn']) : '';
+}
+
+function updatePlanClocks() {
+  document.querySelectorAll('[data-review-since]').forEach((el) => {
+    el.textContent = secs(Math.max(0, Date.now() - Number(el.dataset.reviewSince)));
+  });
 }
 
 function planReviewSection(title, side, record) {
@@ -195,6 +214,7 @@ function planCloudSection(plan) {
 }
 
 async function loadPlanReviews() {
+  clearTimeout(planPoll);
   const load = ++planLoad;
   const list = document.getElementById('planItems');
   const detail = document.getElementById('planDetail');
@@ -202,6 +222,9 @@ async function loadPlanReviews() {
   try {
     const plans = await api('/api/plan-reviews');
     if (load !== planLoad) return;
+    const plansJson = JSON.stringify(plans);
+    if (plansJson === lastPlansJson) return;
+    lastPlansJson = plansJson;
     if (!plans.length) {
       selectedPlan = null;
       list.innerHTML = '<div class="empty">계획 기록이 없습니다.</div>';
@@ -217,23 +240,30 @@ async function loadPlanReviews() {
       });
       detail.innerHTML = `<section><h2>계획</h2><b>${esc(plan.title)}</b>
         <div class="hint">${esc(plan.repo)} · ${esc(when(plan.at))} · ${esc(plan.id)}</div>
-        ${plan.checkError ? `<div class="warn-box">${esc(plan.checkError)}</div>` : ''}</section>
-        ${planReviewSection('로컬 사전 검토', '로컬', plan.local)}
-        ${planCloudSection(plan)}`;
+        ${planProgressMarkup(plan.progress)}
+        ${plan.checkError || plan.progress?.error ? `<div class="warn-box">${esc(plan.checkError || plan.progress.error)}</div>` : ''}</section>
+        ${plan.progress?.status === 'running' && plan.progress.stage === 'local' ? '' : planReviewSection('로컬 사전 검토', '로컬', plan.local)}
+        ${plan.progress?.status === 'running' ? '' : planCloudSection(plan)}`;
+      updatePlanClocks();
     };
     list.innerHTML = plans.map((plan) => `<button type="button" class="item plan-item" data-plan-id="${esc(plan.id)}">
       <span class="task">${esc(plan.title)}</span>
-      <span class="meta">${planBadge(plan.local, '로컬')}${planBadge(plan.cloud, '클라우드')}
-        ${plan.checkError ? badge(['기록 오류', 'b-warn']) : (!plan.local && !plan.cloud ? badge(['검토 기록 없음', 'b-muted']) : '')}
+      <span class="meta">${planProgressMarkup(plan.progress)}${planBadge(plan.local, '로컬')}${planBadge(plan.cloud, '클라우드')}
+        ${plan.checkError ? badge(['기록 오류', 'b-warn']) : (!plan.local && !plan.cloud && !plan.progress ? badge(['검토 기록 없음', 'b-muted']) : '')}
         <span>${esc(plan.repo)}</span><span>${esc(when(plan.at))}</span></span></button>`).join('');
     list.querySelectorAll('button').forEach((button, index) => button.onclick = () => show(plans[index]));
     show(plans.find((plan) => plan.id === selectedPlan) || plans[0]);
   } catch (e) {
     if (load !== planLoad) return;
+    lastPlansJson = null;
     list.innerHTML = '';
     detail.innerHTML = `<div class="empty">계획 기록을 불러오지 못했습니다. ${esc(e.message)}</div>`;
   } finally {
-    if (load === planLoad) detail.removeAttribute('aria-busy');
+    if (load === planLoad) {
+      detail.removeAttribute('aria-busy');
+      updatePlanClocks();
+      if (view === 'plans') planPoll = setTimeout(loadPlanReviews, 2000);
+    }
   }
 }
 
@@ -655,6 +685,10 @@ function setView(next) {
     button.setAttribute('aria-pressed', String(view === id));
   }
   if (showingPlans) loadPlanReviews();
+  else {
+    ++planLoad;
+    clearTimeout(planPoll);
+  }
 }
 document.getElementById('runsTab').onclick = () => setView('runs');
 document.getElementById('plansTab').onclick = () => setView('plans');

@@ -199,6 +199,44 @@ test('review screen API shows the AI review and shadow answers before any review
       assert.equal(byId.blocked.cloud, null);
       assert.match(byId.broken.local.error, /invalid JSON/);
       assert.equal((await fetch(`${link.origin}/api/plan-reviews`)).status, 403);
+
+      const marker = { stage: 'local', startedAt: Date.now() - 2000, stageAt: Date.now() - 2000,
+        deadline: Date.now() + 60000, pid: process.pid, model: local.model };
+      const now = new Date().toISOString();
+      const cloudStart = Date.parse(now) + 1;
+      const show = async (id) => (await get('/api/plan-reviews')).find((plan) => plan.id === id);
+      put('recheck', 'critique-progress.json', marker);
+      let plan = await show('recheck');
+      assert.equal(plan.progress.status, 'running');
+      assert.equal(plan.progress.stage, 'local');
+      assert.equal(plan.progress.model, local.model);
+      assert.equal(plan.local, null);
+      assert.equal(plan.cloud, null);
+      const unchanged = ui.listPlanReviews(path.join(a0, 'plans')).find((p) => p.id === 'recheck');
+      assert.equal(unchanged.cloud.verdict, 'pass');
+      assert.equal('progress' in unchanged, false);
+
+      put('recheck', 'critique-local.json', { ...local, verdict: 'unknown', error: 'HTTP 400: context overflow', at: now });
+      put('recheck', 'critique-progress.json', { ...marker, stage: 'cloud', stageAt: cloudStart });
+      plan = await show('recheck');
+      assert.equal(plan.progress.stage, 'cloud');
+      assert.equal(plan.progress.status, 'running');
+      assert.equal(plan.local.error, 'HTTP 400: context overflow');
+      assert.equal(plan.cloud, null);
+
+      put('recheck', 'critique-progress.json', { ...marker, stage: 'cloud', stageAt: cloudStart, deadline: Date.now() - 1 });
+      assert.equal((await show('recheck')).progress.status, 'timeout');
+      put('recheck', 'critique-progress.json', { ...marker, stage: 'failed', stageAt: cloudStart, error: 'Claude unavailable' });
+      plan = await show('recheck');
+      assert.equal(plan.progress.status, 'error');
+      assert.equal(plan.progress.error, 'Claude unavailable');
+      assert.equal(plan.cloud, null);
+
+      put('recheck', 'critique.json', { critic: 'claude', verdict: 'pass', at: new Date(cloudStart).toISOString() });
+      put('recheck', 'critique-progress.json', { ...marker, stage: 'finished', stageAt: cloudStart + 1 });
+      plan = await show('recheck');
+      assert.equal(plan.progress.status, 'finished');
+      assert.equal(plan.cloud.verdict, 'pass');
     });
   } finally {
     server?.close?.();
@@ -217,6 +255,35 @@ test('plan detail shows a newer cloud critique even after an older local block',
   const out = planCloudSection({ local: blocked, cloud: { critic: 'claude', verdict: 'pass' } });
   assert.doesNotMatch(out, /건너뛰었습니다/);
   assert.match(out, /클라우드 통과/);
+});
+
+test('the plans tab polls while open and cancels polling when switched away', async () => {
+  const html = fs.readFileSync(new URL('../ui.html', import.meta.url), 'utf8');
+  const pick = (pattern) => { const found = pattern.exec(html); assert.ok(found, `missing ${pattern}`); return found[0]; };
+  const src = [pick(/async function loadPlanReviews\(\) \{[\s\S]*?\n\}\n/), pick(/function setView\(next\) \{[\s\S]*?\n\}\n/)].join('');
+  const elem = { setAttribute() {}, removeAttribute() {}, classList: { toggle() {} } };
+  const document = { getElementById: () => elem, querySelectorAll: () => [] };
+  const timers = new Map();
+  let nextTimer = 0;
+  let request;
+  const api = () => new Promise((resolve) => { request = resolve; });
+  const setTimeout = (fn) => (timers.set(++nextTimer, fn), nextTimer);
+  const clearTimeout = (id) => timers.delete(id);
+  const setView = new Function('document', 'api', 'setTimeout', 'clearTimeout', `
+    let view = 'runs', selectedPlan = null, planLoad = 0, planPoll, lastPlansJson;
+    function updatePlanClocks() {}
+    ${src}
+    return setView;
+  `)(document, api, setTimeout, clearTimeout);
+  setView('plans');
+  request([]);
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+  const pending = [...timers.values()][0]();
+  setView('runs');
+  request([]);
+  await pending;
+  assert.equal(timers.size, 0);
 });
 
 test('review points render a where-to-check badge and copyable commands, escaped', () => {
@@ -558,6 +625,66 @@ test('only the local plan preflight disables Ollama thinking', async (t) => {
 
   await review.askLocal('Review a completed patch.', { model: 'test-ollama' });
   assert.equal(Object.hasOwn(JSON.parse(fetchMock.mock.calls[1].arguments[1].body), 'think'), false);
+});
+
+test('local plan preflight retries only a context overflow and keeps the full request', async (t) => {
+  const { preflightCritiqueLocal } = await import('../plan.mjs');
+  const overflow = () => Response.json({
+    error: 'the prompt is longer than the context length currently available to the model',
+  }, { status: 400 });
+  const cases = [
+    { name: 'retry succeeds', model: 'first-local-model', responses: [overflow(), Response.json({
+      message: { content: JSON.stringify({ verdict: 'pass', summary: 'Ready', issues: [] }) },
+    })], verdict: 'pass', error: null },
+    { name: 'retry still overflows', model: 'replacement-local-model', responses: [overflow(), overflow()],
+      verdict: 'unknown', error: /HTTP 400 .*num_ctx=12288.*prompt is longer/ },
+    { name: 'different bad request', model: 'replacement-local-model', responses: [Response.json({
+      error: 'invalid request',
+    }, { status: 400 })], verdict: 'unknown', error: /HTTP 400.*invalid request/ },
+  ];
+  for (const { name, model, responses, verdict, error } of cases) {
+    await t.test(name, async (t) => {
+      const savedModel = process.env.JEVCODE_LOCAL_MODEL;
+      process.env.JEVCODE_LOCAL_MODEL = model;
+      t.after(() => {
+        if (savedModel === undefined) delete process.env.JEVCODE_LOCAL_MODEL;
+        else process.env.JEVCODE_LOCAL_MODEL = savedModel;
+      });
+      const pending = [...responses];
+      const fetchMock = t.mock.method(globalThis, 'fetch', async () => pending.shift());
+      const planDir = tmp('local-crit-context');
+      const result = await preflightCritiqueLocal({
+        planDir, plan: { task: 'Update a function.' }, checkRecord: { id: 'context-test' },
+      });
+      assert.equal(result.verdict, verdict);
+      assert.equal(result.model, model);
+      assert.equal(result.blocked, false);
+      if (error) assert.match(result.error, error);
+      else assert.equal(result.error, null);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(planDir, 'critique-local.json'), 'utf8')), result);
+
+      const requests = fetchMock.mock.calls.map(call => call.arguments[1]);
+      assert.equal(requests.length, responses.length);
+      const first = JSON.parse(requests[0].body);
+      assert.equal(first.model, model);
+      assert.deepEqual(first.options, { temperature: 0 });
+      assert.equal(first.messages[0].content,
+        fs.readFileSync(path.join(planDir, 'critique-local-prompt.txt'), 'utf8'));
+      if (requests.length === 2) {
+        assert.deepEqual(JSON.parse(requests[1].body), {
+          ...first, options: { temperature: 0, num_ctx: 12288 },
+        });
+        assert.equal(requests[1].signal, requests[0].signal);
+      }
+    });
+  }
+
+  await t.test('completed patch review does not request more context', async (t) => {
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => overflow());
+    await assert.rejects(review.askLocal('Review a completed patch.', { model: 'replacement-local-model' }),
+      /HTTP 400.*prompt is longer/);
+    assert.equal(fetchMock.mock.callCount(), 1);
+  });
 });
 
 test('plan approval, queue listing and auto-accept rules (v0.7 D1/D4/D5/5.2)', async () => {

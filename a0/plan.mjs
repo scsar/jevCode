@@ -152,7 +152,10 @@ export function normalizeCritique(raw) {
 // Optional local pre-filter before cloud critique (design v0.7 section 5 / 5.2).
 // Local AI can only block early ('revise') to save cloud tokens; a local 'pass' or error never
 // approves a plan on its own and always falls through to the opposite cloud model.
-export async function preflightCritiqueLocal({ planDir, plan, checkRecord, repo = null, isTracked = null, ask = (p) => askLocal(p, { schema: CRITIQUE_SCHEMA, think: false }) }) {
+export async function preflightCritiqueLocal({
+  planDir, plan, checkRecord, repo = null, isTracked = null,
+  ask = (prompt) => askLocal(prompt, { schema: CRITIQUE_SCHEMA, think: false, retryContextLength: 12_288 }),
+}) {
   const started = Date.now();
   const result = { planId: checkRecord.id, critic: 'local', model: process.env.JEVCODE_LOCAL_MODEL || null, at: new Date().toISOString(), error: null, usage: null };
   try {

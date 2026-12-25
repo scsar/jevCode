@@ -55,6 +55,7 @@ const LAUNCHER_SRC = path.join(HERE, '..', 'spikes', 'a-gate', 'launcher', 'JobL
 const LAUNCHER = path.join(HERE, 'out', 'JobLauncher.exe');
 const SANDBOX_MODE = 'unelevated';
 const LINGER_MS = 5000;
+const CRITIQUE_TIMEOUT_MS = 10 * 60000;
 const QUOTA_HINT = /usage limit|rate.?limit|quota|too many requests|\b429\b|limit reached/i;
 const DENIAL_HINT = /access to the path .* is denied|permission denied|액세스가 거부|patch rejected/i;
 
@@ -187,12 +188,12 @@ function treeDelta(repo, from, to) {
 
 // ---------------------------------------------------------------- launcher + codex
 
-function ensureLauncher() {
+function ensureLauncher(onFailure = die) {
   if (fs.existsSync(LAUNCHER) && fs.statSync(LAUNCHER).mtimeMs >= fs.statSync(LAUNCHER_SRC).mtimeMs) return;
   fs.mkdirSync(path.dirname(LAUNCHER), { recursive: true });
   const csc = path.join(process.env.WINDIR, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
   const r = spawnSync(csc, ['-nologo', '-optimize', `-out:${LAUNCHER}`, LAUNCHER_SRC], { encoding: 'utf8' });
-  if (r.status !== 0) die(`launcher build failed:\n${r.stdout}${r.stderr}`);
+  if (r.status !== 0) onFailure(`launcher build failed:\n${r.stdout}${r.stderr}`);
 }
 
 // Codex CLI is both an agent and the OS sandbox for verification (`codex sandbox`, local, no quota).
@@ -224,8 +225,8 @@ function codexVersion(codex) {
 
 // A Codex update can change the sandbox silently: the first run on each version runs A-gate layer 1
 // (no model, no quota) and stops if the sandbox no longer holds. Passing versions are cached.
-function checkSandboxGate(codex, version) {
-  if (!version) die('Codex CLI 버전을 읽지 못해 샌드박스를 확인할 수 없습니다. `codex --version`을 확인하세요.');
+function checkSandboxGate(codex, version, onFailure = die) {
+  if (!version) onFailure('Codex CLI 버전을 읽지 못해 샌드박스를 확인할 수 없습니다. `codex --version`을 확인하세요.');
   const script = path.join(HERE, '..', 'spikes', 'a-gate', 'run-gate.ps1');
   const gate = ensureGate({
     dir: path.join(HOME, 'a-gate'), version, sandboxMode: SANDBOX_MODE,
@@ -240,7 +241,7 @@ function checkSandboxGate(codex, version) {
     if (!gate.cached) console.log(`  A-gate 통과 (${gate.result.verdict}), 이 버전은 다시 돌리지 않습니다.`);
     return;
   }
-  die(`Codex CLI ${version}에서 A-gate가 통과하지 못했습니다 (${gate.result?.verdict || '결과 없음'}). 샌드박스를 믿을 수 없어 run을 시작하지 않습니다.\n` +
+  onFailure(`Codex CLI ${version}에서 A-gate가 통과하지 못했습니다 (${gate.result?.verdict || '결과 없음'}). 샌드박스를 믿을 수 없어 run을 시작하지 않습니다.\n` +
     `  보고서: ${gate.result?.report || '(없음: 스크립트가 결과를 남기지 못함)'}\n  일시적인 실패였다면 다시 run하면 A-gate를 다시 돌립니다.`);
 }
 
@@ -1305,12 +1306,39 @@ async function cmdPlanCritique(argv) {
   const { planDir, checkRecord, plan } = findPlan(id);
   if (!checkRecord.ok) die(`계획 형식 검사(jevcode plan check)를 통과한 계획만 비판할 수 있습니다: ${checkRecord.id}`);
   if (!fs.existsSync(checkRecord.repo)) die(`저장소 경로가 없습니다: ${checkRecord.repo}`);
+  const preflight = opts['local-preflight'] || process.env.JEVCODE_LOCAL_PREFLIGHT === '1';
+  if (preflight && !process.env.JEVCODE_LOCAL_MODEL) die('로컬 사전 거르기(--local-preflight / JEVCODE_LOCAL_PREFLIGHT=1)에는 JEVCODE_LOCAL_MODEL이 필요합니다.');
+  const release = acquireLock(checkRecord.repo, `critique-${checkRecord.id}`);
+  const startedAt = Date.now();
+  const file = path.join(planDir, 'critique-progress.json');
+  const progress = (stage, error) => {
+    const stageAt = Date.now();
+    // Codex cloud review can spend a separate timeout window on the sandbox gate before launch.
+    const deadline = stageAt + (stage === 'cloud' ? 2 : 1) * CRITIQUE_TIMEOUT_MS;
+    const tmp = `${file}.${process.pid}.tmp`;
+    const model = stage === 'local' ? process.env.JEVCODE_LOCAL_MODEL : undefined;
+    fs.writeFileSync(tmp, JSON.stringify({ stage, startedAt, stageAt, deadline, pid: process.pid, model, error }), 'utf8');
+    fs.renameSync(tmp, file);
+  };
+  try {
+    progress(preflight ? 'local' : 'cloud');
+    process.exitCode = await runPlanCritique({ agent, opts, planDir, checkRecord, plan, preflight, progress });
+    progress('finished');
+  } catch (e) {
+    progress('failed', String(e.message || e).slice(0, 500));
+    console.error(`jevcode: ${e.message || e}`);
+    process.exitCode = 1;
+  } finally {
+    release();
+  }
+}
+
+async function runPlanCritique({ agent, opts, planDir, checkRecord, plan, preflight, progress }) {
   // Re-critiquing a plan invalidates any previous approval until it passes again.
   fs.rmSync(path.join(planDir, 'approval.json'), { force: true });
 
   let localPreflight = null;
-  if (opts['local-preflight'] || process.env.JEVCODE_LOCAL_PREFLIGHT === '1') {
-    if (!process.env.JEVCODE_LOCAL_MODEL) die('로컬 사전 거르기(--local-preflight / JEVCODE_LOCAL_PREFLIGHT=1)에는 JEVCODE_LOCAL_MODEL이 필요합니다.');
+  if (preflight) {
     console.log(`plan critique preflight ${checkRecord.id} (local: ${process.env.JEVCODE_LOCAL_MODEL})...`);
     localPreflight = await preflightCritiqueLocal({ planDir, plan, checkRecord, repo: checkRecord.repo, isTracked: (p) => isTracked(checkRecord.repo, p) });
     const lBlock = localPreflight.issues.filter((i) => i.severity === 'blocking').length;
@@ -1321,8 +1349,9 @@ async function cmdPlanCritique(argv) {
     if (localPreflight.blocked) {
       fs.rmSync(path.join(planDir, 'critique.json'), { force: true });
       console.log(`  로컬 사전 거르기에서 차단되어 클라우드 호출을 건너뜁니다. 기록: ${path.join(planDir, 'critique-local.json')}`);
-      process.exit(1);
+      return 1;
     }
+    progress('cloud');
     console.log('  로컬 단독 통과는 인정하지 않으므로 반대 클라우드 모델로 최종 비판합니다.');
   }
 
@@ -1333,11 +1362,12 @@ async function cmdPlanCritique(argv) {
   const critic = chooseCritic(agent, usable);
   if (!critic) {
     const limit = quotaActive(other);
-    if (limit) die(`계획 비판 모델(${other})이 ${hhmm(limit.until)}까지 사용 한도 상태입니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
-    die(`계획 비판 모델(${other})의 실행 파일을 찾지 못했습니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
+    if (limit) throw new Error(`계획 비판 모델(${other})이 ${hhmm(limit.until)}까지 사용 한도 상태입니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
+    throw new Error(`계획 비판 모델(${other})의 실행 파일을 찾지 못했습니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
   }
-  ensureLauncher();
-  if (critic === 'codex') checkSandboxGate(codex, codexVersion(codex));
+  const rejectReview = (message) => { throw new Error(message); };
+  ensureLauncher(rejectReview);
+  if (critic === 'codex') checkSandboxGate(codex, codexVersion(codex), rejectReview);
 
   console.log(`plan critique ${checkRecord.id} (executor: ${agent}, critic: ${critic}${opts.model ? ` ${opts.model}` : ''})...`);
   const runTemp = path.join(TEMP_ROOT, `critique-${checkRecord.id}`);
@@ -1351,7 +1381,7 @@ async function cmdPlanCritique(argv) {
       critic, agent, planDir, plan, checkRecord, exes: { claude, codex },
       model: opts.model || null, localPreflight,
       hermetic: ['-c', `windows.sandbox=${SANDBOX_MODE}`, ...HERMETIC, '-c', skillsOffArg(), '-c', `sqlite_home=${critiqueState}`, '-c', `log_dir=${critiqueState}`],
-      launch: (command, files) => launch({ ...files, timeoutMs: 10 * 60000, command, env, cwd: checkRecord.repo }),
+      launch: (command, files) => launch({ ...files, timeoutMs: CRITIQUE_TIMEOUT_MS, command, env, cwd: checkRecord.repo }),
     });
   } finally {
     fs.rmSync(critiqueState, { recursive: true, force: true });
@@ -1363,7 +1393,7 @@ async function cmdPlanCritique(argv) {
   for (const i of result.issues) console.log(`  ${i.severity === 'blocking' ? '✗' : '!'} [${i.area}] ${i.detail}`);
   if (result.summary) console.log(`  요약: ${result.summary}`);
   console.log(`  기록: ${path.join(planDir, 'critique.json')}`);
-  if (!result.ok) process.exit(1);
+  return result.ok ? 0 : 1;
 }
 
 function cmdPlanApprove(argv) {
