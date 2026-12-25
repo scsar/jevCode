@@ -799,6 +799,11 @@ test('a re-critique that stops before any verdict drops the old pass, so it cann
   assert.match(r.stderr, /D3 규칙상/);
   assert.equal(fs.existsSync(path.join(planDir, 'critique.json')), false);
   assert.equal(fs.existsSync(path.join(planDir, 'approval.json')), false);
+  // The CLI leaves a 'failed' progress marker for the UI and releases the repo lock.
+  const mark = JSON.parse(fs.readFileSync(path.join(planDir, 'critique-progress.json'), 'utf8'));
+  assert.equal(mark.stage, 'failed');
+  assert.match(mark.error, /D3 규칙상/);
+  assert.deepEqual(fs.readdirSync(path.join(ctlHome, 'a0', 'locks')), []);
 });
 
 test('plan run refuses an executor that is the model which critiqued the plan (D3)', async () => {
@@ -869,4 +874,96 @@ test('Codex quota fallback to Claude respects the flags and D3', async () => {
   // Timeout, live processes or changed Git state: never auto-revert, leave it for review.
   assert.equal(quotaFallback({ ...plan, critic: 'claude', cleanStop: false }), null);
   assert.equal(quotaFallback({ ...plan, cleanStop: false }), 'claude');
+});
+
+// A fake claude.exe (compiled with the csc that builds JobLauncher) drives the real CLI end to end with
+// no real agent: PATH holds only the fake, node, git and System32.
+async function fakeAgentEnv(t) {
+  const { spawnSync } = await import('node:child_process');
+  const bin = tmp('fake-agent');
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  const src = path.join(bin, 'fake.cs');
+  fs.writeFileSync(src, `using System; using System.IO;
+class P { static int Main() {
+  Console.In.ReadToEnd();
+  File.WriteAllText("a.txt", "half done\\n");
+  File.WriteAllText("new.txt", "x\\n");
+  Console.WriteLine("{\\"type\\":\\"rate_limit_event\\",\\"rate_limit_info\\":{\\"status\\":\\"rejected\\",\\"resetsAt\\":4102444800}}");
+  Console.WriteLine("{\\"type\\":\\"result\\",\\"subtype\\":\\"error_during_execution\\",\\"is_error\\":true,\\"result\\":\\"usage limit reached\\"}");
+  return 1;
+} }`);
+  const csc = path.join(process.env.WINDIR, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+  if (!fs.existsSync(csc)) { t.skip('csc.exe not found'); return null; }
+  const built = spawnSync(csc, ['-nologo', `-out:${path.join(bin, 'claude.exe')}`, src], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stdout);
+  const gitDir = path.dirname(execFileSync('where.exe', ['git'], { encoding: 'utf8' }).split(/\r?\n/)[0].trim());
+  const PATH = [bin, path.dirname(process.execPath), gitDir, path.join(process.env.SystemRoot || 'C:\\Windows', 'System32')].join(path.delimiter);
+  // A real codex next to node or git (npm prefix, shims) would run a real model: refuse to test then.
+  const codex = spawnSync('where.exe', ['codex'], { env: { ...process.env, PATH, Path: PATH }, encoding: 'utf8' });
+  if (codex.status === 0 && codex.stdout.trim()) { t.skip(`real codex on the test PATH: ${codex.stdout.trim()}`); return null; }
+  // Shadow providers and the AI reviewer stay off even if a check above ever breaks.
+  return { env: { ...process.env, PATH, Path: PATH, JEVCODE_SHADOW: '', JEVCODE_REVIEWER: 'off' } };
+}
+
+async function approvedPlanFixture(t, { critic }) {
+  const crypto = await import('node:crypto');
+  const ctlHome = tmp('plan-e2e');
+  const repo = fs.realpathSync.native(repoWith({ 'a.txt': 'v1\n' }));
+  t.after(() => { for (const d of [ctlHome, repo]) fs.rmSync(d, { recursive: true, force: true }); });
+  git(repo, 'checkout', '-q', '-b', 'feat/plan');
+  const id = '20261225-000002-e2e0';
+  const planDir = path.join(ctlHome, 'a0', 'plans', id);
+  const taskText = 'a.txt를 고친다.\n';
+  fs.mkdirSync(planDir, { recursive: true });
+  fs.writeFileSync(path.join(planDir, 'task.md'), taskText);
+  fs.writeFileSync(path.join(planDir, 'check.json'), JSON.stringify({ id, repo, ok: true }));
+  fs.writeFileSync(path.join(planDir, 'critique.json'), JSON.stringify({ ok: true, verdict: 'pass', critic }));
+  fs.writeFileSync(path.join(planDir, 'approval.json'), JSON.stringify({
+    planId: id, repo, approvedAt: '2026-12-25T00:00:00Z', taskSha1: crypto.createHash('sha1').update(taskText).digest('hex'),
+  }));
+  return { ctlHome, repo, id, planDir };
+}
+
+test('e2e: an approved plan stopped by a usage limit is reverted and stays approved', async (t) => {
+  const fake = await fakeAgentEnv(t);
+  if (!fake) return;
+  const { spawnSync } = await import('node:child_process');
+  const { listPlans } = await import('../plan.mjs');
+  const { ctlHome, repo, id, planDir } = await approvedPlanFixture(t, { critic: 'codex' });
+  const r = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'plan', 'run', id, '--agent', 'claude'],
+    { cwd: repo, env: { ...fake.env, JEVCODE_HOME: ctlHome }, encoding: 'utf8', timeout: 120_000 });
+  const out = r.stdout + r.stderr;
+  assert.equal(r.status, 0, out);
+  assert.match(out, /계획 20261225-000002-e2e0는 승인 상태로 남습니다.*--agent claude/, out);
+  // Tree restored: the agent's edit undone and its new file removed.
+  assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'v1\n');
+  assert.equal(fs.existsSync(path.join(repo, 'new.txt')), false);
+  // Plan not spent: no run.json, still approved.
+  assert.equal(fs.existsSync(path.join(planDir, 'run.json')), false);
+  assert.equal(listPlans(path.join(ctlHome, 'a0', 'plans'), repo)[0].status, 'approved');
+  const runs = fs.readFileSync(path.join(ctlHome, 'a0', 'runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const run = runs.at(-1);
+  assert.equal(run.quotaStop, true);
+  assert.equal(run.verificationStatus, 'skipped');
+  assert.equal(run.baseTask, 'a.txt를 고친다.\n');
+  const reviews = fs.readFileSync(path.join(ctlHome, 'a0', 'reviews.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(reviews.map((v) => [v.id, v.decision, v.cause, v.source]), [[run.id, 'rejected', 'quota_or_rate_limit', 'auto']]);
+  // The executor got the approval preamble ahead of the task.
+  const prompt = fs.readFileSync(path.join(ctlHome, 'a0', 'runs', run.id, 'prompt.txt'), 'utf8');
+  assert.match(prompt, /^\[JevCode 승인 실행\] 사용자가 계획 20261225-000002-e2e0를/);
+  assert.ok(prompt.endsWith('\n\na.txt를 고친다.\n'));
+});
+
+test('e2e: plan run refuses the critic model when it is picked automatically (D3)', async (t) => {
+  const fake = await fakeAgentEnv(t);
+  if (!fake) return;
+  const { spawnSync } = await import('node:child_process');
+  const { ctlHome, repo, id } = await approvedPlanFixture(t, { critic: 'claude' });
+  // No codex on PATH: chooseAgent picks Claude, which critiqued this plan.
+  const r = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'plan', 'run', id],
+    { cwd: repo, env: { ...fake.env, JEVCODE_HOME: ctlHome }, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /D3: 이 계획은 claude가 비판했으므로 claude로 실행하지 않습니다 \(Codex CLI 없음\)/);
+  assert.equal(fs.existsSync(path.join(ctlHome, 'a0', 'runs')), false);
+  assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'v1\n');
 });
