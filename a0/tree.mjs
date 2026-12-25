@@ -28,8 +28,15 @@ export function snapshotTree(repo, runDir) {
 }
 
 // Undo a run that stopped on a usage limit so the fallback run starts from the same tree. The lock
-// is still held, so nothing else changed the files. Returns null when the tree could not be matched.
+// is still held, so nothing else changed the files. Returns null when the tree could not be matched,
+// also when a step throws (a locked file, a failed backup copy): every caller then takes its failure path
+// and still records the run. A failed backup copy throws before anything is deleted or overwritten.
 export function restoreToTree(repo, runDir, tree) {
+  try { return restoreOrThrow(repo, runDir, tree); }
+  catch (e) { console.log(`  ! 되돌리기 오류: ${e.code || e.message} (보관본: ${path.join(runDir, 'restore-backup')})`); return null; }
+}
+
+function restoreOrThrow(repo, runDir, tree) {
   const now = snapshotTree(repo, runDir);
   const lines = tryGit(repo, ['-c', 'core.quotepath=false', 'diff', '--name-status', '--no-renames', tree, now]).split('\n').filter(Boolean);
   const restored = [];

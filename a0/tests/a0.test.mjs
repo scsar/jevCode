@@ -82,6 +82,19 @@ test('automatic restore keeps a copy of every file it overwrites or deletes', ()
   assert.equal(fs.readFileSync(path.join(out.backup, 'a.txt'), 'utf8'), 'agent\n');
 });
 
+test('a restore that throws returns null and deletes nothing when the backup copy fails', () => {
+  const repo = repoWith({ 'a.txt': 'start\n' });
+  const runDir = tmp('run');
+  const start = snapshotTree(repo, runDir);
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'agent\n');
+  fs.writeFileSync(path.join(repo, 'new.txt'), 'agent\n');
+  // A plain file where the backup folder goes makes the first copy throw.
+  fs.writeFileSync(path.join(runDir, 'restore-backup'), 'not a folder');
+  assert.equal(restoreToTree(repo, runDir, start), null);
+  assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'agent\n');
+  assert.equal(fs.readFileSync(path.join(repo, 'new.txt'), 'utf8'), 'agent\n');
+});
+
 test('restore with nothing to undo makes no backup', () => {
   const repo = repoWith({ 'a.txt': 'a\n' });
   const runDir = tmp('run');
@@ -966,4 +979,33 @@ test('e2e: plan run refuses the critic model when it is picked automatically (D3
   assert.match(r.stderr, /D3: 이 계획은 claude가 비판했으므로 claude로 실행하지 않습니다 \(Codex CLI 없음\)/);
   assert.equal(fs.existsSync(path.join(ctlHome, 'a0', 'runs')), false);
   assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'v1\n');
+});
+
+test('a rejected run whose protected file a check changed blocks the next run until it is fixed', async (t) => {
+  const fake = await fakeAgentEnv(t);
+  if (!fake) return;
+  const { spawnSync } = await import('node:child_process');
+  const ctlHome = tmp('pending-protected');
+  const repo = fs.realpathSync.native(repoWith({ 'checks/x.mjs': 'ok\n' }));
+  t.after(() => { for (const d of [ctlHome, repo]) fs.rmSync(d, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(ctlHome, 'a0'), { recursive: true });
+  // The run itself changed nothing (empty delta); its verification rewrote checks/x.mjs and the revert failed.
+  fs.writeFileSync(path.join(ctlHome, 'a0', 'runs.jsonl'), JSON.stringify({ id: 'r-prot', repo, task: 't', delta: [], protectedChanged: ['checks/x.mjs'], protectedChangedBy: 'verify' }) + '\n');
+  fs.writeFileSync(path.join(ctlHome, 'a0', 'reviews.jsonl'), JSON.stringify({ id: 'r-prot', decision: 'rejected', cause: 'protected_changed', source: 'auto' }) + '\n');
+  fs.writeFileSync(path.join(repo, 'checks/x.mjs'), 'tampered\n');
+  const run = () => spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'run', '--agent', 'claude', 'other task'],
+    { cwd: repo, env: { ...fake.env, JEVCODE_HOME: ctlHome }, encoding: 'utf8', timeout: 120_000 });
+  const blocked = (why) => {
+    const r = run();
+    assert.equal(r.status, 1, `${why}\n${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /정리되지 않은 run[\s\S]*r-prot {2}→ 보호 파일 직접 복구/, why);
+  };
+  blocked('tampered check');
+  // A UI revert (delta only) does not count as fixing the check.
+  fs.writeFileSync(path.join(ctlHome, 'a0', 'reverts.jsonl'), JSON.stringify({ runId: 'r-prot', restored: [], removed: [], source: 'ui' }) + '\n');
+  blocked('after a UI revert');
+  assert.equal(fs.existsSync(path.join(ctlHome, 'a0', 'runs')), false);
+  // Fixed by hand: no longer pending (the run then stops later, on its own D3/agent checks or launch).
+  git(repo, 'checkout', '--', 'checks/x.mjs');
+  assert.doesNotMatch(run().stderr, /r-prot/);
 });

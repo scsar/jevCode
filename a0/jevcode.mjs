@@ -525,16 +525,23 @@ async function runVerification({ repo, runDir, runTemp, env, commands, timeoutMs
 function pendingRuns(repo) {
   const reviews = new Map(readJsonl(REVIEWS).map((v) => [v.id, v]));
   const committed = new Set(readJsonl(COMMITS).map((c) => c.runId));
-  const reverted = new Set(readJsonl(REVERTS).map((r) => r.runId));
+  const revertLog = readJsonl(REVERTS);
+  const reverted = new Set(revertLog.map((r) => r.runId));
+  // Only the automatic D5 revert restores protected files a check changed; a UI revert covers the run's delta only.
+  const autoReverted = new Set(revertLog.filter((r) => r.source === 'auto').map((r) => r.runId));
   const pending = [];
   for (const r of readJsonl(RUNS)) {
     if (r.repo !== repo) continue;
     const review = reviews.get(r.id);
     const paths = r.delta.map((d) => d.path);
-    let dirty = false;
-    if (paths.length) {
-      try { dirty = git(repo, ['status', '--porcelain', '--', ...paths], { GIT_LITERAL_PATHSPECS: '1' }) !== ''; } catch { dirty = true; }
-    }
+    const isDirty = (list) => {
+      if (!list.length) return false;
+      try { return git(repo, ['status', '--porcelain', '--', ...list], { GIT_LITERAL_PATHSPECS: '1' }) !== ''; } catch { return true; }
+    };
+    const dirty = isDirty(paths);
+    // Protected files a verification command changed are outside the run's delta; a failed revert leaves them.
+    const checkTampered = r.protectedChangedBy === 'verify' && !autoReverted.has(r.id) && isDirty(r.protectedChanged || []);
+    if (checkTampered) { pending.push({ id: r.id, need: '보호 파일 직접 복구 (검증 명령이 바꿈)', files: r.protectedChanged.length }); continue; }
     if (!review) pending.push({ id: r.id, need: '리뷰', files: paths.length });
     else if (review.decision === 'accepted' && !committed.has(r.id) && dirty) pending.push({ id: r.id, need: '커밋 (수락됨)', files: paths.length });
     else if (review.decision === 'rejected' && !reverted.has(r.id) && dirty) pending.push({ id: r.id, need: '되돌리기 (거절됨)', files: paths.length });
@@ -724,7 +731,7 @@ async function cmdRun(argv) {
   }
   const pending = pendingRuns(repo);
   if (pending.length && !opts['allow-pending']) {
-    console.error('jevcode: 정리되지 않은 run이 있습니다. 리뷰 화면(jevcode ui)에서 먼저 처리하세요.');
+    console.error('jevcode: 정리되지 않은 run이 있습니다. 아래 항목을 먼저 처리하세요(대부분 리뷰 화면 jevcode ui).');
     for (const p of pending) console.error(`  ${p.id}  → ${p.need}${p.files ? ` (파일 ${p.files}개)` : ''}`);
     console.error('  그대로 진행하려면 --allow-pending (다음 run이 남은 파일 위에 쌓이고, 커밋이 막힐 수 있습니다)');
     process.exit(1);
@@ -892,7 +899,14 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     const rejectProtected = () => {
       console.log(`  ! 보호 경로가 바뀜(${protectedWhen === 'run' ? '실행기' : '검증 명령'}): ${protectedHit.join(', ')}. 거절하고 되돌립니다.`);
       protectedRevert = restoreToTree(repo, runDir, startTree);
-      if (!protectedRevert) console.log('  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않습니다. 거절은 기록했으니 파일은 리뷰 화면에서 되돌리세요.');
+      if (!protectedRevert && protectedWhen === 'verify') {
+        const inStart = (f) => { try { git(repo, ['cat-file', '-e', `${startTree}:${f}`]); return true; } catch { return false; } };
+        const old = protectedHit.filter(inStart);
+        const added = protectedHit.filter((f) => !inStart(f));
+        console.log('  ! 자동 되돌리기 실패: 검증 중 바뀐 보호 파일은 리뷰 화면으로 되돌릴 수 없습니다. 직접 복구하세요:');
+        if (old.length) console.log(`    git restore --source=${startTree} -- ${old.map((f) => `"${f}"`).join(' ')}`);
+        if (added.length) console.log(`    새로 생긴 파일 삭제: ${added.join(', ')}`);
+      } else if (!protectedRevert) console.log('  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않습니다. 거절은 기록했으니 파일은 리뷰 화면에서 되돌리세요.');
     };
     if (protectedHit.length) rejectProtected();
     const verifyCommands = [...cfg.verify, ...checks];
@@ -907,10 +921,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     });
     if (fallback === 'd3') console.log('  ! Codex 한도 도달: 이 계획은 Claude가 비판해서(D3) Claude로 넘기지 않습니다.');
     if (fallback) {
-      let undone = null;
-      // A thrown restore (e.g. a locked file) must take the failure path below, not skip the run record.
-      try { undone = startTree === endTree ? { restored: [], removed: [] } : restoreToTree(repo, runDir, startTree); }
-      catch (e) { console.log(`  ! 되돌리기 오류: ${e.code || e.message}`); }
+      const undone = startTree === endTree ? { restored: [], removed: [] } : restoreToTree(repo, runDir, startTree);
       if (undone && fallback === 'claude') autoFallback = undone;
       else if (undone) quotaStop = undone;
       else console.log(`  ! 자동 되돌리기 실패: 작업 트리가 run 전 상태와 맞지 않아 ${fallback === 'claude' ? 'Claude로 넘기지 않습니다' : '계획은 실행된 것으로 남습니다'}. 리뷰 화면에서 처리하세요.`);
@@ -1023,7 +1034,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
       const at = new Date().toISOString();
       appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'protected_changed', source: 'auto', at,
         reason: `보호 경로(합격 검사)가 바뀜(${protectedWhen === 'run' ? '실행기' : '검증 명령'}): ${protectedHit.join(', ')}. `
-          + (protectedRevert ? '자동으로 되돌림' : '자동 되돌리기 실패, 파일은 리뷰 화면에서 되돌려야 함') });
+          + (protectedRevert ? '자동으로 되돌림' : protectedWhen === 'verify' ? '자동 되돌리기 실패, 보호 파일은 직접 복구해야 함' : '자동 되돌리기 실패, 파일은 리뷰 화면에서 되돌려야 함') });
       if (protectedRevert) appendJsonl(REVERTS, { runId: id, restored: protectedRevert.restored, removed: protectedRevert.removed,
         ...(protectedRevert.backup ? { backup: protectedRevert.backup } : {}), at, source: 'auto' });
     }
