@@ -144,10 +144,63 @@ test('protected paths match files and folders, ignoring case and separators', as
   assert.deepEqual(protectedHits(names, ['checks/extra.mjs']), ['checks/extra.mjs']);
 });
 
+test('literal Git status batches keep long queues aligned with detail and isolate errors', async () => {
+  const { runStates } = await import('../changes.mjs');
+  const repo = repoWith({ 'a [1].txt': 'old\n', 'old name.txt': 'old\n' });
+  const runs = [];
+  const history = { runs, commits: new Map(), reverts: new Map(), reviews: new Map(), autoReverted: new Set() };
+  const add = (id, file, root = repo) => {
+    runs.push({ id, repo: root, delta: [{ path: file }] });
+    history.reviews.set(id, { id, decision: 'accepted' });
+  };
+  const broken = tmp('broken-worktree');
+  fs.writeFileSync(path.join(broken, '.git'), 'bad gitdir\n', 'utf8');
+  fs.writeFileSync(path.join(repo, 'a [1].txt'), 'new\n', 'utf8');
+  fs.mkdirSync(path.join(repo, 'nested'));
+  fs.writeFileSync(path.join(repo, 'nested', '한글.txt'), 'added\n', 'utf8');
+  git(repo, 'mv', 'old name.txt', 'new name.txt');
+  add('literal', 'a [1].txt');
+  add('other', 'a 1.txt');
+  for (let i = 0; i < 850; i++) add('old' + i, 'unmodified/' + 'x'.repeat(50) + i);
+  add('too-long', 'x'.repeat(35000));
+  add('untracked', 'nested/한글.txt');
+  add('deleted', 'old name.txt');
+  add('renamed', 'new name.txt');
+  add('broken', 'a [1].txt', broken);
+  add('invalid', '../outside.txt');
+  const states = runStates(history);
+  for (const id of ['literal', 'untracked', 'deleted', 'renamed']) {
+    assert.equal(states.get(id).nextAction, 'commit', id);
+    assert.deepEqual(states.get(id), runStates(history, runs.filter((r) => r.id === id)).get(id));
+  }
+  assert.equal(states.get('other').nextAction, 'none');
+  for (const id of ['broken', 'invalid', 'too-long']) assert.equal(states.get(id).nextAction, 'inspect', id);
+});
+
+test('automatic stop and retry flags alone do not prove recovery', async () => {
+  const { runState } = await import('../state.mjs');
+  const id = 'attempt';
+  for (const field of ['autoRetry', 'autoFallback', 'quotaStop']) {
+    const run = { id, delta: [], [field]: field === 'autoFallback' ? 'claude' : true };
+    const history = { reviews: new Map([[id, { decision: 'rejected' }]]), commits: new Map(), reverts: new Map() };
+    assert.equal(runState(run, history).nextAction, 'inspect');
+    history.reverts.set(id, { runId: id, source: 'auto' });
+    assert.equal(runState(run, history).nextAction, 'none');
+  }
+});
+
+test('a torn JSONL record never disappears from a run decision', async () => {
+  const { readJsonl } = await import('../records.mjs');
+  const file = path.join(tmp('torn'), 'reviews.jsonl');
+  fs.writeFileSync(file, '{}\n{', 'utf8');
+  assert.throws(() => readJsonl(file), /reviews\.jsonl 2행/);
+});
+
 test('review screen API shows the AI review and shadow answers before any review', async (t) => {
   const a0 = path.join(home, 'a0');
   fs.mkdirSync(path.join(a0, 'runs', 'r1'), { recursive: true });
-  fs.writeFileSync(path.join(a0, 'runs.jsonl'), JSON.stringify({ id: 'r1', repo: 'C:/x/repo', tag: null, task: 't\n',
+  const repo = repoWith({ 'a.txt': 'start\n' });
+  fs.writeFileSync(path.join(a0, 'runs.jsonl'), JSON.stringify({ id: 'r1', repo, tag: null, task: 't\n',
     startedAt: '2026-10-05T00:00:00Z', executionOutcome: 'completed', verificationStatus: 'passed', policyStatus: 'clean',
     acceptanceStatus: 'needs_review', durations: {}, delta: [], commands: [], denials: [], errors: [], verification: [], lastMessage: '' }) + '\n');
   fs.writeFileSync(path.join(a0, 'decisions.jsonl'), JSON.stringify({ runId: 'r1', provider: 'rules', questionsVersion: QUESTIONS_VERSION,
@@ -175,6 +228,137 @@ test('review screen API shows the AI review and shadow answers before any review
     assert.equal(saved.decision, 'rejected');
     assert.equal(saved.cause, null);
     assert.equal('explainable' in saved || 'viewedMs' in saved, false);
+    await t.test('CLI and UI mutations share one workspace lock, with reads and other repos still available', async () => {
+      const { withRepoLock } = await import('../lock.mjs');
+      const { spawnSync } = await import('node:child_process');
+      const post = (action, body) => fetch(link.origin + '/api/runs/r1/' + action, {
+        method: 'POST', headers, body: JSON.stringify(body),
+      });
+      const before = fs.readFileSync(path.join(a0, 'reviews.jsonl'), 'utf8');
+      const cli = (...args) => spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), ...args],
+        { cwd: repo, encoding: 'utf8', timeout: 10000 });
+      await withRepoLock(repo, 'busy', async () => {
+        for (const action of ['review', 'commit', 'revert', 'accept-and-commit', 'reject-and-revert']) {
+          const result = await post(action, { decision: action.startsWith('reject') ? 'rejected' : 'accepted', message: 'test' });
+          assert.equal(result.status, 409, action);
+        }
+        assert.equal((await get('/api/runs/r1')).review.decision, 'rejected');
+        for (const args of [['review', 'r1', 'accept'], ['run', '--plan', 'absent']]) {
+          const result = cli(...args);
+          assert.equal(result.status, 1);
+          assert.match(result.stderr, /repository is locked by run busy/);
+        }
+        await withRepoLock(tmp('other'), 'other', () => {});
+      });
+      assert.equal(fs.readFileSync(path.join(a0, 'reviews.jsonl'), 'utf8'), before);
+      await assert.rejects(withRepoLock(repo, 'error', () => { throw new Error('expected'); }), /expected/);
+      assert.match(cli('run', '--plan', 'absent').stderr, /no plan absent/);
+      assert.equal((await post('accept-and-commit', { message: '' })).status, 400);
+      assert.equal((await post('reject-and-revert', { decision: 'accepted' })).status, 400);
+      assert.equal(fs.readFileSync(path.join(a0, 'reviews.jsonl'), 'utf8'), before);
+      const failed = await (await post('accept-and-commit', { message: 'test', note: 'keep', checklist: [true] })).json();
+      assert.equal(failed.ok, false);
+      const review = (await get('/api/runs/r1')).review;
+      assert.equal(review.decision, 'accepted');
+      assert.equal(review.reason, 'keep');
+      assert.deepEqual(review.checklist, [true]);
+    });
+    await t.test('a removed worktree still accepts standalone reviews, never Git actions', async () => {
+      fs.appendFileSync(path.join(a0, 'runs.jsonl'), JSON.stringify({
+        id: 'gone', repo: path.join(a0, 'missing'), task: 'old run', delta: [], denials: [], verification: [],
+      }) + '\n', 'utf8');
+      const post = (action) => fetch(link.origin + '/api/runs/gone/' + action, {
+        method: 'POST', headers, body: JSON.stringify({ decision: 'rejected' }),
+      });
+      assert.equal((await post('review')).status, 200);
+      assert.equal((await post('reject-and-revert')).status, 404);
+    });
+    await t.test('combined actions commit or revert under the review lock', async () => {
+      const dir = tmp('combined');
+      git(repo, 'config', 'user.name', 't');
+      git(repo, 'config', 'user.email', 't@t');
+      git(repo, 'checkout', '-q', '-b', 'feat/combined');
+      for (const action of ['reject-and-revert', 'accept-and-commit']) {
+        const file = path.join(repo, 'a.txt');
+        const startTree = snapshotTree(repo, dir);
+        fs.writeFileSync(file, 'updated\n', 'utf8');
+        const endTree = snapshotTree(repo, dir);
+        fs.appendFileSync(path.join(a0, 'runs.jsonl'), JSON.stringify({
+          id: action, repo, task: 'combined', startTree, endTree, delta: [{ path: 'a.txt' }], denials: [], verification: [],
+        }) + '\n', 'utf8');
+        const post = () => fetch(link.origin + '/api/runs/' + action + '/' + action, {
+          method: 'POST', headers, body: JSON.stringify({ message: 'test: update' }),
+        });
+        const result = await (await post()).json();
+        assert.equal(result.ok, true, JSON.stringify(result));
+        const expected = action.startsWith('reject') ? 'start' : 'updated';
+        assert.equal(fs.readFileSync(file, 'utf8').trim(), expected);
+        assert.equal(git(repo, 'show', 'HEAD:a.txt'), expected);
+        assert.equal((await post()).status, 409);
+      }
+    });
+    await t.test('the default queue matches CLI state, including old, protected and contradictory records', async () => {
+      const { FILES, append } = await import('../records.mjs');
+      const file = path.join(repo, 'a.txt');
+      fs.writeFileSync(file, 'modified\n', 'utf8');
+      const record = (id, fields = {}) => append(FILES.runs, { id, repo, delta: [{ path: 'a.txt' }], ...fields });
+      const review = (id, decision) => append(FILES.reviews, { id, decision });
+      record('todo');
+      record('accept');
+      review('accept', 'rejected');
+      review('accept', 'accepted');
+      record('reject');
+      review('reject', 'rejected');
+      record('conflict');
+      review('conflict', 'accepted');
+      append(FILES.commits, { runId: 'conflict', sha: '1234567' });
+      append(FILES.reverts, { runId: 'conflict' });
+      record('missing-delta', { delta: undefined });
+      record('missing-worktree', { repo: path.join(repo, 'gone') });
+      record('missing-sha');
+      review('missing-sha', 'accepted');
+      append(FILES.commits, { runId: 'missing-sha' });
+      for (const source of ['ui', 'auto']) {
+        record(source, { delta: [], protectedChangedBy: 'verify', protectedChanged: ['a.txt'] });
+        review(source, 'rejected');
+        append(FILES.reverts, { runId: source, source, restored: [], removed: [] });
+      }
+
+      const runs = await get('/api/runs');
+      const expected = {
+        todo: 'review', accept: 'commit', reject: 'revert', ui: 'restore_protected', auto: 'none', conflict: 'inspect',
+        'missing-delta': 'inspect', 'missing-worktree': 'inspect', 'missing-sha': 'inspect',
+        'reject-and-revert': 'none', 'accept-and-commit': 'none',
+      };
+      for (const [id, action] of Object.entries(expected)) {
+        const { state } = runs.find((r) => r.id === id);
+        assert.equal(state.nextAction, action, id);
+        assert.equal(state.blocksRun, action !== 'none', id);
+        assert.deepEqual((await get('/api/runs/' + id)).state, state);
+      }
+
+      const html = fs.readFileSync(new URL('../ui.html', import.meta.url), 'utf8');
+      assert.match(html, /let filter = 'blocked'/);
+      const source = html.slice(html.indexOf('function filteredRuns('), html.indexOf('function actionBadge('));
+      const { filteredRuns, nextRunId } = new Function(source + '; return { filteredRuns, nextRunId };')();
+      const rows = ['todo', 'accept', 'auto', 'reject'].map((id) => runs.find((r) => r.id === id));
+      assert.deepEqual(filteredRuns(rows, 'blocked').map((r) => r.id), ['todo', 'accept', 'reject']);
+      assert.deepEqual(filteredRuns(rows, 'pending').map((r) => r.id), ['todo']);
+      assert.equal(filteredRuns(rows, 'all').length, 4);
+      assert.equal(nextRunId(rows, 'blocked', 'accept'), 'reject');
+      assert.equal(nextRunId(rows, 'blocked', 'reject'), 'todo');
+
+      const cli = (...args) => execFileSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), ...args],
+        { cwd: repo, encoding: 'utf8' });
+      assert.match(cli('show', 'accept-and-commit'), /next: none/);
+      assert.match(cli('show', 'missing-delta'), /next: inspect/);
+      assert.match(cli('log', '100'), /accept\s+.*accepted\s+commit/);
+      fs.writeFileSync(file, 'updated\n', 'utf8');
+      assert.equal((await get('/api/runs/accept')).state.nextAction, 'none');
+      assert.equal((await get('/api/runs/reject')).state.workspaceStatus, 'clean');
+      assert.equal((await get('/api/runs/ui')).state.nextAction, 'none');
+      assert.equal((await get('/api/runs/todo')).state.nextAction, 'review');
+    });
     await t.test('plan reviews show local blocks, cloud results, and unreadable records', async () => {
       assert.deepEqual(await get('/api/plan-reviews'), []);
       const put = (id, name, record) => {
@@ -225,7 +409,8 @@ test('review screen API shows the AI review and shadow answers before any review
       assert.equal(plan.progress.model, local.model);
       assert.equal(plan.local, null);
       assert.equal(plan.cloud, null);
-      const unchanged = ui.listPlanReviews(path.join(a0, 'plans')).find((p) => p.id === 'recheck');
+      const { listPlanReviews } = await import('../records.mjs');
+      const unchanged = listPlanReviews(path.join(a0, 'plans')).find((p) => p.id === 'recheck');
       assert.equal(unchanged.cloud.verdict, 'pass');
       assert.equal('progress' in unchanged, false);
 
@@ -387,7 +572,23 @@ test('a reviewer process that fails or prints junk leaves every point unknown, n
   assert.equal(ok.error, null);
   assert.equal(ok.points[0].status, 'pass');
   assert.equal(review.readReview(runDir).points[0].status, 'pass');
-  const crashed = await review.reviewRun({ reviewer: 'codex', runDir, record, verification: [], exes: { codex: 'x' }, launch: async () => ({ state: { terminatedBy: 'none', mainExitCode: 1, activeProcesses: 0 } }) });
+  const codex = { reviewer: 'codex', runDir, record, verification: [], exes: { codex: 'x' }, model: 'review-model', hermetic: ['-c', 'test=true'] };
+  const last = path.join(runDir, 'review-last.txt');
+  const fresh = await review.reviewRun({ ...codex, launch: async (command, files) => {
+    assert.equal(files.stdinFile, path.join(runDir, 'review-prompt.txt'));
+    assert.equal(files.stderrFile, path.join(runDir, 'review.err.txt'));
+    assert.equal(command[command.indexOf('-o') + 1], last);
+    assert.deepEqual(command.slice(-3), ['-m', codex.model, '-']);
+    assert.ok(command.includes('test=true') && command.includes('read-only'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(command[command.indexOf('--output-schema') + 1], 'utf8')), review.SCHEMA);
+    fs.writeFileSync(last, JSON.stringify({ summary: 'fresh', points: [{ index: 0, status: 'pass', evidence: 'x' }] }), 'utf8');
+    return { state: okState };
+  } });
+  assert.deepEqual([fresh.error, fresh.summary, fresh.points[0].status], [null, 'fresh', 'pass']);
+  const stale = await review.reviewRun({ ...codex, launch: async () => ({ state: okState }) });
+  assert.ok(stale.error);
+  assert.equal(stale.points[0].status, 'unknown');
+  const crashed = await review.reviewRun({ ...codex, launch: async () => ({ state: { terminatedBy: 'none', mainExitCode: 1, activeProcesses: 0 } }) });
   assert.deepEqual([crashed.error, crashed.points[0].status], ['exit 1', 'unknown']);
 });
 
@@ -474,7 +675,7 @@ test('plan check: acceptance checks must fail now, check files should be protect
 });
 
 test('plan critique: strictly opposite cloud model and fail-closed normalization', async () => {
-  const { chooseCritic, normalizeCritique, critiquePlan } = await import('../plan.mjs');
+  const { chooseCritic, normalizeCritique, critiquePlan, CRITIQUE_SCHEMA } = await import('../plan.mjs');
   assert.equal(chooseCritic('codex', () => true), 'claude');
   assert.equal(chooseCritic('claude', () => true), 'codex');
   assert.equal(chooseCritic('codex', (n) => n === 'codex'), null, 'never falls back to the same model');
@@ -523,9 +724,15 @@ test('plan critique: strictly opposite cloud model and fail-closed normalization
   assert.deepEqual([passed.ok, passed.verdict, passed.error], [true, 'pass', null]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(planDir, 'critique.json'), 'utf8')).verdict, 'pass');
 
+  const stateFile = path.join(planDir, 'critique.launcher.json');
+  fs.writeFileSync(stateFile, JSON.stringify(okState), 'utf8');
   const revised = await critiquePlan({
     critic: 'codex', agent: 'claude', planDir, plan, checkRecord, exes: { codex: 'x' },
-    launch: async (command) => {
+    launch: async (command, files) => {
+      assert.equal(files.stdinFile, path.join(planDir, 'critique-prompt.txt'));
+      assert.equal(files.stateFile, stateFile);
+      assert.equal(fs.existsSync(stateFile), false);
+      assert.deepEqual(JSON.parse(fs.readFileSync(command[command.indexOf('--output-schema') + 1], 'utf8')), CRITIQUE_SCHEMA);
       assert.ok(command.includes('--sandbox') && command.includes('read-only'));
       const lastFile = command[command.indexOf('-o') + 1];
       fs.writeFileSync(lastFile, JSON.stringify({ verdict: 'revise', summary: '경계 누락', issues: [{ severity: 'blocking', area: 'scope', detail: '빈 입력 처리 미정의' }] }));
@@ -561,6 +768,115 @@ test('plan critique: strictly opposite cloud model and fail-closed normalization
     });
     assert.deepEqual([r.ok, r.verdict, r.error], [false, 'unknown', err]);
   }
+});
+
+test('plan critique falls back to agy (Gemini), which is never the executor', async () => {
+  const { agyModel, chooseCritic, critiquePlan, isCloudPassCritique, evaluateAutoAccept } = await import('../plan.mjs');
+  const only = (...names) => (n) => names.includes(n);
+  assert.equal(chooseCritic('codex', only('claude', 'agy')), 'claude', 'the opposite model comes first');
+  assert.equal(chooseCritic('codex', only('codex', 'agy')), 'agy');
+  assert.equal(chooseCritic('claude', only('claude', 'agy')), 'agy');
+  assert.equal(chooseCritic('codex', only('codex')), null);
+  // An explicit critic gets no fallback and is never the executor.
+  assert.equal(chooseCritic('codex', only('claude', 'agy'), 'agy'), 'agy');
+  assert.equal(chooseCritic('codex', only('agy'), 'claude'), null);
+  assert.equal(chooseCritic('codex', () => true, 'codex'), null);
+  assert.equal(chooseCritic('codex', () => true, 'local'), null);
+
+  // agy also serves Claude models: it always runs an explicit Gemini model (D3).
+  assert.equal(agyModel('gemini-3.1-pro', {}), 'gemini-3.1-pro');
+  assert.equal(agyModel('claude-opus-5-5', {}), 'gemini-4-hydrogen-medium', 'a fallback ignores a claude/codex --model');
+  assert.equal(agyModel(null, { JEVCODE_AGY_MODEL: 'gemini-x' }), 'gemini-x');
+  assert.equal(agyModel(null, { JEVCODE_AGY_MODEL: 'claude-sonnet-5' }), 'gemini-4-hydrogen-medium');
+  assert.equal(agyModel('gemini-y', { JEVCODE_AGY_MODEL: 'gemini-x' }), 'gemini-y');
+  assert.equal(agyModel(null, {}), 'gemini-4-hydrogen-medium');
+
+  const cmd = review.reviewerCommand('agy', { exe: 'agy.exe', schema: { type: 'object' }, timeoutSec: 570, model: 'g' });
+  assert.equal(cmd.at(-1), '-p=');
+  assert.ok(cmd.includes('--no-server') && cmd.includes('--sandbox'));
+  assert.deepEqual(JSON.parse(cmd[cmd.indexOf('--settings') + 1]), { toolPermission: 'request-review', permissions: { allow: [] } });
+  assert.equal(cmd.includes('--disable-slash-commands'), false, 'agy turns plan mode off with it');
+  assert.equal(cmd.filter((a) => a.startsWith('-p')).length, 1);
+  for (const [flag, value] of [['--input-format', 'stream-json'], ['--output-format', 'stream-json'], ['--mode', 'plan'], ['--json-schema', '{"type":"object"}'], ['--print-timeout', '570s'], ['--model', 'g']]) {
+    assert.equal(cmd[cmd.indexOf(flag) + 1], value, flag);
+  }
+  const ok = { event: 'result', result: { status: 'SUCCESS', structured_output: { summary: 'ok', verdict: 'pass' }, usage: { input_tokens: 27208, output_tokens: 346, cache_read_tokens: 22807 } } };
+  assert.deepEqual(review.parseReviewerOutput('agy', { stdout: `{"event":"start"}\nnoise\n${JSON.stringify(ok)}\n` }),
+    { raw: { summary: 'ok', verdict: 'pass' }, usage: { input: 27208, output: 346 } });
+  assert.throws(() => review.parseReviewerOutput('agy', { stdout: JSON.stringify({ event: 'result', result: { status: 'ERROR', response: '', error: 'stream input message is missing the "event" field' } }) }),
+    /^Error: agy: stream input message is missing the "event" field$/);
+  assert.throws(() => review.parseReviewerOutput('agy', { stdout: '{"event":"start"}\n' }), /agy: no result event/);
+
+  const planDir = tmp('agy-crit');
+  const repo = repoWith({ 'checks/x.mjs': 'assert.equal(add(2, 3), 5);\n' });
+  const plan = { task: '기능 추가\n', checks: ['node checks/x.mjs'], protected: ['checks/'], reviewPoints: [] };
+  const checkRecord = { id: 'p3', checks: [{ command: 'node checks/x.mjs', status: 'failed', exitCode: 1, tail: 'AssertionError' }], warnings: [] };
+  const got = await critiquePlan({
+    critic: 'agy', agent: 'codex', planDir, plan, checkRecord, exes: { agy: 'agy.exe' }, repo, timeoutSec: 425, model: 'gemini-4-hydrogen-medium',
+    isTracked: (p) => p.replace(/\\/g, '/') === 'checks/x.mjs',
+    launch: async (command, files) => {
+      assert.equal(command[0], 'agy.exe');
+      assert.equal(command[command.indexOf('--print-timeout') + 1], '425s');
+      const lines = fs.readFileSync(files.stdinFile, 'utf8').split('\n').filter(Boolean);
+      assert.equal(lines.length, 1);
+      const event = JSON.parse(lines[0]);
+      assert.equal(event.event, 'user');
+      assert.match(event.message.content, /--- checks\/x\.mjs ---\nassert\.equal\(add\(2, 3\), 5\)/);
+      assert.match(event.message.content, /Base your critique on the task/);
+      fs.writeFileSync(files.stdoutFile, `${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', usage: { input_tokens: 9, output_tokens: 4 },
+        structured_output: { verdict: 'pass', summary: '검사가 요구를 잡음', issues: [] } } })}\n`);
+      return { state: { terminatedBy: 'none', mainExitCode: 0, activeProcesses: 0 } };
+    },
+  });
+  assert.deepEqual([got.ok, got.verdict, got.error], [true, 'pass', null]);
+  const saved = JSON.parse(fs.readFileSync(path.join(planDir, 'critique.json'), 'utf8'));
+  assert.deepEqual([saved.critic, saved.model, saved.verdict, saved.usage], ['agy', 'gemini-4-hydrogen-medium', 'pass', { input: 9, output: 4 }]);
+  assert.match(fs.readFileSync(path.join(planDir, 'critique-prompt.txt'), 'utf8'), /^You critique/, 'humans still get the plain prompt');
+
+  // agy may approve a plan, but it is no accepted post-run AI reviewer.
+  assert.equal(isCloudPassCritique(saved), true);
+  assert.equal(isCloudPassCritique({ ...saved, model: 'claude-opus-5-5' }), false, 'agy serving Claude is no D3 critic');
+  assert.equal(isCloudPassCritique({ ...saved, model: null }), false);
+  const record = { agent: 'codex', executionOutcome: 'completed', policyStatus: 'clean', verificationStatus: 'passed',
+    checks: ['node checks/x.mjs'], delta: [{ status: 'M', path: 'a.js' }], reviewPoints: [] };
+  const pass = [{ index: 0, status: 'pass', evidence: 'ok' }];
+  assert.equal(evaluateAutoAccept({ record, approval: {}, critic: 'agy', aiReview: { reviewer: 'claude', points: pass }, branch: 'feat/x' }).ok, true);
+  assert.match(evaluateAutoAccept({ record, approval: {}, critic: 'agy', aiReview: { reviewer: 'agy', points: pass }, branch: 'feat/x' }).reasons.join('\n'), /클라우드 AI 리뷰가 아니어서/);
+});
+
+test('plan critique refuses an explicit critic that is the executor (D3)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const ctlHome = tmp('critic-d3');
+  const PATH = [path.dirname(process.execPath), path.join(process.env.SystemRoot || 'C:\\Windows', 'System32')].join(path.delimiter);
+  const r = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'plan', 'critique', '20261225-000000-abcd', '--agent', 'codex', '--critic', 'codex'],
+    { env: { ...process.env, PATH, Path: PATH, JEVCODE_HOME: ctlHome, JEVCODE_LOCAL_PREFLIGHT: '' }, encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /D3: 실행기\(codex\)와 같은 모델로는 계획을 비판하지 않습니다/);
+
+  const r2 = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'plan', 'critique', '20261225-000000-abcd', '--agent', 'codex', '--critic', 'agy', '--model', 'claude-opus-5-5'],
+    { env: { ...process.env, PATH, Path: PATH, JEVCODE_HOME: ctlHome, JEVCODE_LOCAL_PREFLIGHT: '' }, encoding: 'utf8' });
+  assert.equal(r2.status, 1, r2.stderr);
+  assert.match(r2.stderr, /D3: agy 비판에는 Gemini 모델\(gemini-\*\)만 씁니다 \(--model claude-opus-5-5\)/);
+});
+
+test('critics without tools see protected files inline and are told what is missing', async () => {
+  const { buildCritiquePrompt, readCheckSources } = await import('../plan.mjs');
+  const repo = repoWith({ 'checks/x.mjs': 'run();\n', 'Tests/Accept.cs': 'Assert.Equal(5, Add(2, 3));\n', 'Tests/sub/a.cs': 'x\n' });
+  const tracked = new Set(['checks/x.mjs', 'Tests/Accept.cs', 'Tests/sub']);
+  const plan = { checks: ['dotnet test --filter Accept', 'node checks/x.mjs', 'node checks/gone.mjs'], protected: ['Tests/Accept.cs', 'Tests/*.cs', 'Tests/sub/', 'checks/x.mjs'] };
+  const inlined = readCheckSources({ repo, plan, isTracked: (p) => tracked.has(p.replace(/\/+$/, '')) });
+  assert.deepEqual(inlined.checkSources.map((s) => s.path), ['checks/x.mjs', 'Tests/Accept.cs'], 'check files first, then protected files, each once');
+  assert.deepEqual(inlined.notInlined, [{ path: 'checks/gone.mjs', why: 'not tracked' }, { path: 'Tests/*.cs', why: 'glob' }, { path: 'Tests/sub/', why: 'folder' }]);
+  assert.deepEqual(readCheckSources({ repo, plan, isTracked: (p) => tracked.has(p.replace(/\/+$/, '')), maxTotalChars: 3 }).notInlined.find((n) => n.path === 'Tests/Accept.cs'), { path: 'Tests/Accept.cs', why: 'over budget' });
+
+  const base = { task: 't', checks: [], protectedPaths: plan.protected, ...inlined };
+  const noTools = buildCritiquePrompt({ ...base, hasTools: false });
+  assert.match(noTools, /--- Tests\/Accept\.cs ---\nAssert\.Equal\(5, Add\(2, 3\)\)/);
+  assert.match(noTools, /=== CHECK AND PROTECTED FILES NOT SHOWN ===\nchecks\/gone\.mjs \(not tracked\)\nTests\/\*\.cs \(glob\)/);
+  assert.match(noTools, /not shown below, report it as a blocking "checks" issue/);
+  const withTools = buildCritiquePrompt({ task: 't', checks: [], protectedPaths: plan.protected });
+  assert.doesNotMatch(withTools, /blocking "checks" issue|NOT SHOWN|ACCEPTANCE CHECK FILES/);
+  assert.doesNotMatch(buildCritiquePrompt({ ...base, hasTools: true }), /blocking "checks" issue|NOT SHOWN/);
 });
 
 test('plan critique local preflight: only blocks early on revise, never approves alone', async () => {
@@ -753,7 +1069,7 @@ test('plan approval, queue listing and auto-accept rules (v0.7 D1/D4/D5/5.2)', a
   // The executor reviewing its own code does not auto-accept.
   assert.match(evaluateAutoAccept({ record: baseRecord, approval, critic: 'claude', aiReview: { ...cloudPass, reviewer: 'codex' }, branch: 'feat/x' }).reasons.join('\n'), /같은 모델\(codex\)의 AI 리뷰/);
 
-  // Auto-commit via shared ui.mjs commitRun on a work branch.
+  // Auto-commit via shared changes.mjs commitRun on a work branch.
   const repo = repoWith({ 'a.txt': 'v1\n' });
   git(repo, 'checkout', '-q', '-b', 'feat/auto');
   const rd = tmp('auto-commit');
@@ -763,7 +1079,7 @@ test('plan approval, queue listing and auto-accept rules (v0.7 D1/D4/D5/5.2)', a
   const a0 = path.join(home, 'a0');
   fs.mkdirSync(a0, { recursive: true });
   fs.appendFileSync(path.join(a0, 'reviews.jsonl'), JSON.stringify({ id: 'r-auto', decision: 'accepted', source: 'auto', at: '2026-12-14T10:00:00Z' }) + '\n');
-  const { commitRun, suggestedMessage } = await import('../ui.mjs');
+  const { commitRun, suggestedMessage } = await import('../changes.mjs');
   const run = { id: 'r-auto', repo, tag: 'feature', task: 'update a\n', startTree, endTree, delta: [{ status: 'M', path: 'a.txt' }], lastMessage: 'Commit: feat: update a' };
   const cm = commitRun(run, suggestedMessage(run), { source: 'auto' });
   assert.equal(cm.ok, true);
@@ -886,7 +1202,40 @@ test('Codex quota fallback to Claude respects the flags and D3', async () => {
   assert.equal(quotaFallback({ ...plan, protectedChanged: true }), null);
   // Timeout, live processes or changed Git state: never auto-revert, leave it for review.
   assert.equal(quotaFallback({ ...plan, critic: 'claude', cleanStop: false }), null);
-  assert.equal(quotaFallback({ ...plan, cleanStop: false }), 'claude');
+  assert.equal(quotaFallback({ ...plan, cleanStop: false }), null);
+  assert.equal(quotaFallback({ ...plan, critic: 'agy', cleanStop: false }), null);
+  assert.equal(quotaFallback({ ...plan, critic: 'agy' }), 'claude');
+});
+
+test('an executor launch failure stops the event follower and removes only its own SIGINT listener', async () => {
+  const { EventEmitter } = await import('node:events');
+  const signals = new EventEmitter();
+  const existing = () => {};
+  signals.on('SIGINT', existing);
+  const cli = fs.readFileSync(new URL('../jevcode.mjs', import.meta.url), 'utf8');
+  const source = cli.match(/^async function executeAgent\([\s\S]*?^\}/m)[0];
+  const create = new Function('process', 'path', 'claudeExe', 'claudeCommand', 'followEvents', 'launch', source + '; return executeAgent;');
+  const env = { TEMP: 'temp' };
+  for (const failAt of ['launch', 'stop']) {
+    let stopped = 0;
+    const follow = () => () => {
+      stopped++;
+      if (failAt === 'stop') throw new Error('stop failed');
+    };
+    const execute = create(signals, path, () => 'fake', (exe, model) => [exe, model], follow, async (args) => {
+      assert.equal(signals.listenerCount('SIGINT'), 2);
+      assert.deepEqual(args.command, ['fake', 'test-model']);
+      assert.equal(args.env, env);
+      assert.equal(args.timeoutMs, 1234);
+      assert.equal(args.cwd, 'repo');
+      if (failAt === 'launch') throw new Error('launch failed');
+      return { state: null };
+    });
+    await assert.rejects(execute({ agent: 'claude', opts: { 'claude-model': 'test-model' },
+      runDir: 'run', repo: 'repo', env, timeoutMs: 1234 }), { message: failAt + ' failed' });
+    assert.equal(stopped, 1);
+    assert.deepEqual(signals.listeners('SIGINT'), [existing]);
+  }
 });
 
 // A fake claude.exe (compiled with the csc that builds JobLauncher) drives the real CLI end to end with
@@ -937,6 +1286,107 @@ async function approvedPlanFixture(t, { critic }) {
   return { ctlHome, repo, id, planDir };
 }
 
+test('e2e: an interrupted attempt survives a dead CLI lock and cannot be bypassed or replayed', async (t) => {
+  const fake = await fakeAgentEnv(t);
+  if (!fake) return;
+  const { spawnSync } = await import('node:child_process');
+  const { repoKey } = await import('../lock.mjs');
+  const { ctlHome, repo, id, planDir } = await approvedPlanFixture(t, { critic: 'codex' });
+  const cli = path.join(import.meta.dirname, '..', 'jevcode.mjs');
+  const base = path.join(ctlHome, 'a0');
+  const marker = path.join(base, 'recovery', repoKey(repo) + '.json');
+  const env = { ...fake.env, JEVCODE_HOME: ctlHome, TEST_NODE: process.execPath, TEST_MARKER: marker };
+  const invoke = (cwd, ...args) => spawnSync(process.execPath, args, { cwd, env, encoding: 'utf8', timeout: 30000 });
+  const run = (...args) => invoke(repo, cli, ...args);
+  // Terminate only this isolated Node child, before the executor starts and without exit handlers.
+  const stop = `
+    import fs from 'node:fs';
+    import { pathToFileURL } from 'node:url';
+    const rename = fs.renameSync;
+    fs.renameSync = (src, dst) => {
+      rename(src, dst);
+      if (dst === process.env.TEST_MARKER && process.execPath === process.env.TEST_NODE) process.kill(process.pid, 'SIGKILL');
+    };
+    await import(pathToFileURL(process.argv[1]).href);
+  `;
+  const child = invoke(repo, '--input-type=module', '-e', stop, cli, 'plan', 'run', id, '--agent', 'claude');
+  assert.notEqual(child.status, 0, child.stdout + child.stderr);
+  const read = () => JSON.parse(fs.readFileSync(marker, 'utf8'));
+  const { runId, planId, pid, status, startTree } = read();
+  assert.deepEqual([planId, pid, status, startTree], [id, child.pid, 'running', git(repo, 'rev-parse', 'HEAD^{tree}')]);
+  assert.ok(fs.existsSync(path.join(base, 'locks', repoKey(repo) + '.lock')));
+  assert.match(run('run', '--allow-pending', '--agent', 'invalid', 'test').stderr, /jevcode recover/);
+  assert.match(run('plan', 'check', 'missing.md').stderr, /jevcode recover/);
+  assert.match(run('recover', 'other', '--confirm').stderr, /일치하지 않습니다/);
+  const other = repoWith({ 'a.txt': 'other\n' });
+  assert.match(invoke(other, cli, 'run', '--plan', 'absent').stderr, /no plan absent/);
+  const runFile = path.join(planDir, 'run.json');
+  const launcher = path.join(base, 'runs', runId, 'verify-0.launcher.json');
+  fs.writeFileSync(launcher, JSON.stringify({ mainPid: process.pid, final: false }), 'utf8');
+  assert.match(run('recover', runId, '--confirm').stderr, /프로세스/);
+  assert.equal(fs.existsSync(runFile), false);
+  fs.writeFileSync(launcher, JSON.stringify({ final: true, activeProcesses: 0 }), 'utf8');
+  const info = run('recover', runId);
+  assert.equal(info.status, 0, info.stderr);
+  assert.ok(info.stdout.includes(startTree));
+  assert.equal(read().status, 'running');
+  assert.equal(fs.existsSync(runFile), false);
+  const confirmed = run('recover', runId, '--confirm');
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(read().status, 'recovered');
+  assert.equal(JSON.parse(fs.readFileSync(runFile, 'utf8')).interrupted, true);
+  assert.match(run('plan', 'run', id).stderr, /이미 실행된 계획/);
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+});
+
+test('recovery shows only matching trailers after start and never reconstructs a commit from one', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { repoKey } = await import('../lock.mjs');
+  const { writeJsonAtomic } = await import('../records.mjs');
+  const { ctlHome, repo, id, planDir } = await approvedPlanFixture(t, { critic: 'codex' });
+  const cli = path.join(import.meta.dirname, '..', 'jevcode.mjs');
+  const call = (...args) => spawnSync(process.execPath, [cli, ...args],
+    { cwd: repo, env: { ...process.env, JEVCODE_HOME: ctlHome }, encoding: 'utf8', timeout: 15000 });
+  const base = path.join(ctlHome, 'a0');
+  const key = repoKey(repo);
+  const runId = '20261226-120000-abcd';
+  const dir = path.join(base, 'runs', runId);
+  fs.mkdirSync(dir, { recursive: true });
+  const commit = (message) => {
+    git(repo, 'commit', '--allow-empty', '-q', '-m', message);
+    return git(repo, 'rev-parse', 'HEAD');
+  };
+  const trailer = 'Jevcode-Run: ' + runId;
+  const startHead = commit('before\n\n' + trailer);
+  const startTree = git(repo, 'rev-parse', 'HEAD^{tree}');
+  const marker = path.join(base, 'recovery', key + '.json');
+  const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  const attempt = { status: 'running', runId, planId: id, pid: exited.pid, repo, startHead, startTree };
+  writeJsonAtomic(marker, attempt);
+  const runFile = path.join(planDir, 'run.json');
+  const existing = JSON.stringify({ runId, committed: false, reasons: ['preserve'] });
+  fs.writeFileSync(runFile, existing, 'utf8');
+  const candidate = commit('real\n\n' + trailer);
+  commit('suffix\n\n' + trailer + '-extra');
+  commit('body\n\n' + trailer + '\n\nnot a trailer');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'preserve me\n', 'utf8');
+  const before = git(repo, 'rev-parse', 'HEAD');
+  const info = call('recover');
+  assert.equal(info.status, 0, info.stderr);
+  assert.equal(info.stdout.split('\n').find((line) => line.includes('Jevcode-Run')).trim().split(' ').at(-1), candidate);
+  assert.match(call('plan', 'run', id).stderr, /jevcode recover/);
+  const lock = path.join(base, 'locks', key + '.lock');
+  writeJsonAtomic(lock, { repo, pid: process.pid, runId: 'other' });
+  assert.match(call('recover', runId, '--confirm').stderr, /repository is locked/);
+  writeJsonAtomic(lock, { repo, pid: exited.pid, runId: 'dead' });
+  const confirmed = call('recover', runId, '--confirm');
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(fs.readFileSync(runFile, 'utf8'), existing);
+  assert.equal(fs.existsSync(path.join(base, 'commits.jsonl')), false);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), before);
+  assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'preserve me\n');
+});
+
 test('e2e: an approved plan stopped by a usage limit is reverted and stays approved', async (t) => {
   const fake = await fakeAgentEnv(t);
   if (!fake) return;
@@ -957,10 +1407,16 @@ test('e2e: an approved plan stopped by a usage limit is reverted and stays appro
   const runs = fs.readFileSync(path.join(ctlHome, 'a0', 'runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const run = runs.at(-1);
   assert.equal(run.quotaStop, true);
+  const { repoKey } = await import('../lock.mjs');
+  const marker = JSON.parse(fs.readFileSync(path.join(ctlHome, 'a0', 'recovery', repoKey(repo) + '.json'), 'utf8'));
+  assert.deepEqual([marker.status, marker.runId], ['completed', run.id]);
   assert.equal(run.verificationStatus, 'skipped');
   assert.equal(run.baseTask, 'a.txt를 고친다.\n');
   const reviews = fs.readFileSync(path.join(ctlHome, 'a0', 'reviews.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(reviews.map((v) => [v.id, v.decision, v.cause, v.source]), [[run.id, 'rejected', 'quota_or_rate_limit', 'auto']]);
+  const revert = JSON.parse(fs.readFileSync(path.join(ctlHome, 'a0', 'reverts.jsonl'), 'utf8'));
+  assert.deepEqual([revert.runId, revert.source, revert.at], [run.id, 'auto', reviews[0].at]);
+  assert.deepEqual([revert.restored, revert.removed], [['a.txt'], ['new.txt']]);
   // The executor got the approval preamble ahead of the task.
   const prompt = fs.readFileSync(path.join(ctlHome, 'a0', 'runs', run.id, 'prompt.txt'), 'utf8');
   assert.match(prompt, /^\[JevCode 승인 실행\] 사용자가 계획 20261225-000002-e2e0를/);
@@ -1001,6 +1457,10 @@ test('a rejected run whose protected file a check changed blocks the next run un
     assert.match(r.stderr, /정리되지 않은 run[\s\S]*r-prot {2}→ 보호 파일 직접 복구/, why);
   };
   blocked('tampered check');
+  const override = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'run', '--allow-pending', '--agent', 'invalid', 'other task'],
+    { cwd: repo, env: { ...fake.env, JEVCODE_HOME: ctlHome }, encoding: 'utf8', timeout: 120_000 });
+  assert.match(override.stderr, /--agent takes codex/);
+  assert.doesNotMatch(override.stderr, /r-prot/);
   // A UI revert (delta only) does not count as fixing the check.
   fs.writeFileSync(path.join(ctlHome, 'a0', 'reverts.jsonl'), JSON.stringify({ runId: 'r-prot', restored: [], removed: [], source: 'ui' }) + '\n');
   blocked('after a UI revert');

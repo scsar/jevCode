@@ -11,9 +11,10 @@
 //   jevcode run [--tag t] [--agent codex|claude] [--model m] [--claude-model m] [--timeout-min n]
 //               [--prompt-file f | --plan <plan-id>] [--no-fallback] [--no-retry] [--allow-pending] [--allow-rejected] "task"
 //   jevcode plan check <task-file>   (v0.7: acceptance checks must fail on the current code)
-//   jevcode plan critique <plan-id> [--agent codex|claude] [--model m] [--local-preflight]  (v0.7 D3)
+//   jevcode plan critique <plan-id> [--agent codex|claude] [--critic claude|codex|agy] [--model m] [--local-preflight]  (v0.7 D3)
 //   jevcode plan approve <plan-id> [--auto-play] | list [--all] | run <plan-id>|--all  (v0.7 step 4)
 //   jevcode log [n] | show <id> | stats
+//   jevcode recover [<run-id>] [--confirm]
 //   jevcode review <id> accept|reject [--cause <cause>] [reason]
 //   jevcode ui                      (local review screen, see ui.mjs)
 //   jevcode init ... --unity        (after each run: host-side Unity recompile + console check)
@@ -30,22 +31,20 @@ import { fileURLToPath } from 'node:url';
 import { CAUSES, FIELDS_SENT, buildState, formatDecision, providers, runShadow } from './decisions.mjs';
 import { ensureGate } from './gate.mjs';
 import { chooseReviewer, handoffText, readReview, reviewRun } from './review.mjs';
-import { approvedPlanPreamble, approvePlan, chooseCritic, critiquePlan, evaluateAutoAccept, isCloudPassCritique, judgePlan, listPlans, preflightCritiqueLocal, quotaFallback, runTaskFields, taskDigest } from './plan.mjs';
+import { agyModel, approvedPlanPreamble, approvePlan, chooseCritic, CRITIC_MODELS, critiquePlan, evaluateAutoAccept, isCloudPassCritique, isGeminiModel, judgePlan, listPlans, preflightCritiqueLocal, quotaFallback, runTaskFields, taskDigest } from './plan.mjs';
 import { badProtectedRule, protectedHits, splitTask } from './taskfile.mjs';
 import { restoreToTree, snapshotTree } from './tree.mjs';
+import { withReviews, displayRun } from './state.mjs';
+import { ROOT, FILES, readJsonl, loadHistory, readAttempt, writeJsonAtomic, attemptProcesses, append as appendJsonl } from './records.mjs';
+import { repoKey, withRepoLock, RepositoryBusy } from './lock.mjs';
+import { commitCheck, commitRun, suggestedMessage, runStates, recoveryEvidence } from './changes.mjs';
 import { runEnv } from './env.mjs';
 import { rejectedTwins } from './twins.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // JEVCODE_HOME relocates all control data; tests must set it so real A0 records are never touched.
 const HOME = process.env.JEVCODE_HOME || path.join(process.env.LOCALAPPDATA, 'JevCode');
-const ROOT = path.join(HOME, 'a0');
-const RUNS = path.join(ROOT, 'runs.jsonl');
-const REVIEWS = path.join(ROOT, 'reviews.jsonl');
-const BYPASSES = path.join(ROOT, 'bypasses.jsonl');
-const DECISIONS = path.join(ROOT, 'decisions.jsonl');
-const COMMITS = path.join(ROOT, 'commits.jsonl');
-const REVERTS = path.join(ROOT, 'reverts.jsonl');
+const { runs: RUNS, reviews: REVIEWS, bypasses: BYPASSES, decisions: DECISIONS, reverts: REVERTS } = FILES;
 const PRE_MERGE_PLAY = path.join(ROOT, 'pre-merge-play.jsonl');
 const CONFIG = path.join(ROOT, 'repos.json');
 // Last known usage-limit state per agent, so the next run can start on the other agent.
@@ -64,16 +63,6 @@ const DENIAL_HINT = /access to the path .* is denied|permission denied|액세스
 function die(msg) {
   console.error(`jevcode: ${msg}`);
   process.exit(1);
-}
-
-function readJsonl(file) {
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-}
-
-function appendJsonl(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, JSON.stringify(obj) + '\n');
 }
 
 function readConfig() {
@@ -128,31 +117,6 @@ function parseArgs(argv, flags) {
 function repoRoot() {
   try { return fs.realpathSync.native(git(process.cwd(), ['rev-parse', '--show-toplevel'])); }
   catch { die('not inside a git repository'); }
-}
-
-// Lock key: real path + file identity; never case-folded (design 6.1).
-function repoKey(repo) {
-  const st = fs.statSync(repo, { bigint: true });
-  return sha1(`${repo}|${st.dev}|${st.ino}`).slice(0, 16);
-}
-
-function acquireLock(repo, runId) {
-  const lock = path.join(ROOT, 'locks', `${repoKey(repo)}.lock`);
-  fs.mkdirSync(path.dirname(lock), { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, runId, repo }), { flag: 'wx' });
-      return () => fs.rmSync(lock, { force: true });
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      const holder = JSON.parse(fs.readFileSync(lock, 'utf8'));
-      let alive = true;
-      try { process.kill(holder.pid, 0); } catch { alive = false; }
-      if (alive) die(`repository is locked by run ${holder.runId} (pid ${holder.pid})`);
-      fs.rmSync(lock, { force: true });
-    }
-  }
-  die('could not acquire lock');
 }
 
 // Tree of tracked + untracked (non-ignored) files via a throwaway index; the user's index is untouched.
@@ -276,10 +240,15 @@ const HERMETIC = [
   '-c', 'features.hooks=false', '-c', 'features.skill_mcp_dependency_install=false',
 ];
 
-function claudeExe() {
-  const r = spawnSync('where.exe', ['claude'], { encoding: 'utf8' });
+function reviewHermeticArgs(stateDir) {
+  return ['-c', `windows.sandbox=${SANDBOX_MODE}`, ...HERMETIC, '-c', skillsOffArg(), '-c', `sqlite_home=${stateDir}`, '-c', `log_dir=${stateDir}`];
+}
+
+function whereExe(name) {
+  const r = spawnSync('where.exe', [name], { encoding: 'utf8' });
   return (r.stdout || '').split(/\r?\n/).find((l) => l.toLowerCase().endsWith('.exe')) || null;
 }
+const claudeExe = () => whereExe('claude');
 
 // Claude Code has no OS sandbox on Windows, so the Claude run gets no way to execute anything:
 // --restricted drops the shell/code/web tools, ignores user, project and local settings files (so no
@@ -522,33 +491,15 @@ async function runVerification({ repo, runDir, runTemp, env, commands, timeoutMs
 // the next run then builds on them and its commit gets blocked. Such runs stop a new run unless
 // --allow-pending. "Left behind" = the run's files still differ from HEAD, so resolving it by hand
 // (committing or reverting outside the UI) also clears it.
-function pendingRuns(repo) {
-  const reviews = new Map(readJsonl(REVIEWS).map((v) => [v.id, v]));
-  const committed = new Set(readJsonl(COMMITS).map((c) => c.runId));
-  const revertLog = readJsonl(REVERTS);
-  const reverted = new Set(revertLog.map((r) => r.runId));
-  // Only the automatic D5 revert restores protected files a check changed; a UI revert covers the run's delta only.
-  const autoReverted = new Set(revertLog.filter((r) => r.source === 'auto').map((r) => r.runId));
-  const pending = [];
-  for (const r of readJsonl(RUNS)) {
-    if (r.repo !== repo) continue;
-    const review = reviews.get(r.id);
-    const paths = r.delta.map((d) => d.path);
-    const isDirty = (list) => {
-      if (!list.length) return false;
-      try { return git(repo, ['status', '--porcelain', '--', ...list], { GIT_LITERAL_PATHSPECS: '1' }) !== ''; } catch { return true; }
-    };
-    const dirty = isDirty(paths);
-    // Protected files a verification command changed are outside the run's delta; a failed revert leaves them.
-    const checkTampered = r.protectedChangedBy === 'verify' && !autoReverted.has(r.id) && isDirty(r.protectedChanged || []);
-    if (checkTampered) { pending.push({ id: r.id, need: '보호 파일 직접 복구 (검증 명령이 바꿈)', files: r.protectedChanged.length }); continue; }
-    if (!review) pending.push({ id: r.id, need: '리뷰', files: paths.length });
-    else if (review.decision === 'accepted' && !committed.has(r.id) && dirty) pending.push({ id: r.id, need: '커밋 (수락됨)', files: paths.length });
-    else if (review.decision === 'rejected' && !reverted.has(r.id) && dirty) pending.push({ id: r.id, need: '되돌리기 (거절됨)', files: paths.length });
-  }
-  return pending;
+function pendingRuns(repo, history) {
+  const runs = history.runs.filter((r) => r.repo === repo);
+  const states = runStates(history, runs);
+  return runs.filter((r) => states.get(r.id).blocksRun).map((r) => {
+    const state = states.get(r.id);
+    const files = state.nextAction === 'restore_protected' ? r.protectedChanged : r.delta;
+    return { id: r.id, need: state.reason, files: files?.length };
+  });
 }
-
 
 // ---------------------------------------------------------------- local servers + Unity check
 
@@ -685,12 +636,90 @@ function chooseAgent(opts, codex) {
   return { agent: 'claude', why: `Codex 한도 ${hhmm(codexLimit.until)}까지` };
 }
 
+const attemptFile = (repo) => path.join(ROOT, 'recovery', repoKey(repo) + '.json');
+
+function requireSettledAttempt(repo) {
+  const prior = readAttempt(attemptFile(repo), repo);
+  if (prior?.status === 'running') {
+    die('중단된 실행이 있습니다. --allow-pending으로 건너뛸 수 없습니다. 확인: jevcode recover ' + prior.runId);
+  }
+}
+
+function cmdRecover(argv) {
+  const { rest, opts } = parseArgs(argv, { confirm: 'bool' });
+  const [id] = rest;
+  if (rest.length > 1 || id?.startsWith('-') || (opts.confirm && !id)) die('usage: jevcode recover [<run-id>] [--confirm]');
+  const repo = repoRoot();
+  const inspect = () => inspectAttempt(repo, id, opts.confirm);
+  return opts.confirm ? withRepoLock(repo, 'recover-' + id, inspect) : inspect();
+}
+
+function inspectAttempt(repo, id, confirm) {
+  const file = attemptFile(repo);
+  const attempt = readAttempt(file, repo);
+  if (attempt?.status !== 'running') {
+    if (id) die('이 작업 트리에서 중단된 실행을 찾을 수 없습니다: ' + id);
+    console.log('중단된 실행이 없습니다.');
+    return;
+  }
+  const { runId, planId, startTree, startHead, pid } = attempt;
+  if (id && id !== runId) die('현재 작업 트리의 중단된 실행 ID와 일치하지 않습니다: ' + runId);
+  const dir = path.join(ROOT, 'runs', runId);
+  console.log('중단 여부 확인:', runId, '계획:', planId || '-', 'CLI PID:', pid);
+  console.log('작업 트리:', repo, '\n실행 자료:', dir, '\n시작 스냅샷:', startTree);
+  const history = loadHistory();
+  const record = history.runs.find((r) => r.id === runId);
+  if (record && (record.repo !== repo || record.startTree !== startTree || (record.planId ?? null) !== planId)) {
+    die('실행 기록과 중단된 작업의 근거가 일치하지 않습니다.');
+  }
+  const { status, head, candidates } = recoveryEvidence(attempt);
+  console.log('시작 HEAD:', startHead || '-', '현재 HEAD:', head || '-');
+  console.log('Git 상태:', status || 'clean');
+  console.log('실행 기록:', record?.executionOutcome || '없음', '리뷰:', history.reviews.get(runId)?.decision || '-',
+    '커밋 기록:', history.commits.get(runId)?.sha || '-', '되돌리기 기록:', history.reverts.has(runId));
+  console.log('Jevcode-Run 커밋 후보 (완료 근거 아님):', candidates === null ? '확인 불가' : candidates.join(', ') || '없음');
+  let planFile;
+  if (planId) {
+    const plan = findPlan(planId);
+    if (plan.id !== planId || plan.checkRecord.repo !== repo) die('계획과 중단된 작업의 저장소가 일치하지 않습니다.');
+    if (plan.runRecord) {
+      if (plan.runRecord.runId !== runId) die('계획이 다른 실행에 연결되어 있습니다.');
+      console.log('기존 계획 실행 기록 유지:', runId);
+    } else {
+      planFile = path.join(plan.planDir, 'run.json');
+      if (fs.existsSync(planFile)) die('계획 실행 기록을 확인할 수 없습니다: ' + planFile);
+      console.log('확인하면 중단된 계획은 사용한 것으로 기록합니다. 다시 실행하려면 새 계획을 검사·승인하세요.');
+    }
+  }
+  const { live, unknown } = attemptProcesses(attempt, dir);
+  if (unknown.length) console.log('런처 종료 확인 불가:', unknown.join(', '));
+  if (live.length) {
+    console.log('실행 중이거나 종료를 확인할 수 없는 PID:', live.join(', '));
+    if (confirm) die('관련 프로세스가 종료되기 전에는 중단 상태를 해제할 수 없습니다.');
+    return;
+  }
+  if (!confirm) {
+    console.log('실행기·검증·AI 리뷰·Unity 작업 종료와 파일 상태를 직접 확인한 후 해제: jevcode recover ' + runId + ' --confirm');
+    return;
+  }
+  const at = new Date().toISOString();
+  if (planFile) writeJsonAtomic(planFile, { runId, at, interrupted: true, reasons: ['CLI 중단 후 사용자 확인. 자동 수락·커밋 여부 미확인.'] });
+  writeJsonAtomic(file, { ...attempt, status: 'recovered', recoveredAt: at });
+  console.log('중단 상태를 해제했습니다. Git과 기존 리뷰·커밋·복구 기록은 변경하지 않았습니다.');
+}
+
 async function cmdRun(argv) {
   const { opts, rest } = parseArgs(argv, {
     tag: 'value', model: 'value', 'claude-model': 'value', agent: 'value', 'timeout-min': 'value', 'prompt-file': 'value', plan: 'value',
     'allow-pending': 'bool', 'allow-rejected': 'bool', 'no-fallback': 'bool', 'no-retry': 'bool',
   });
   const repo = repoRoot();
+  return withRepoLock(repo, 'run', () => runLocked(repo, opts, rest));
+}
+
+async function runLocked(repo, opts, rest) {
+  requireSettledAttempt(repo);
+  const recoveryFile = attemptFile(repo);
   let approvedPlan = null;
   let fromFile = null;
   if (opts.plan) {
@@ -722,14 +751,15 @@ async function cmdRun(argv) {
   else checkSandboxGate(codex, codexVer);
   // A task identical to one rejected for the agent's work (an old command pasted again) stops here
   // unless --allow-rejected; operational rejections (quota, timeout, ...) are meant to be rerun as-is.
-  const twins = rejectedTwins({ root: ROOT, runs: readJsonl(RUNS), reviews: new Map(readJsonl(REVIEWS).map((v) => [v.id, v])), repo, task });
+  const history = loadHistory();
+  const twins = rejectedTwins({ root: ROOT, runs: history.runs, reviews: history.reviews, repo, task });
   if (twins.length && !opts['allow-rejected']) {
     console.error('jevcode: 이 명령은 이전에 거절된 run과 글자까지 같습니다. 예전 명령을 다시 붙여 넣은 것 아닌지 확인하세요.');
     for (const t of twins) console.error(`  ${t.id}  거절 (${t.cause || '-'})${t.reason ? `: ${t.reason.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`);
     console.error('  같은 명령을 일부러 다시 돌리려면 --allow-rejected');
     process.exit(1);
   }
-  const pending = pendingRuns(repo);
+  const pending = pendingRuns(repo, history);
   if (pending.length && !opts['allow-pending']) {
     console.error('jevcode: 정리되지 않은 run이 있습니다. 아래 항목을 먼저 처리하세요(대부분 리뷰 화면 jevcode ui).');
     for (const p of pending) console.error(`  ${p.id}  → ${p.need}${p.files ? ` (파일 ${p.files}개)` : ''}`);
@@ -740,38 +770,39 @@ async function cmdRun(argv) {
   if (approvedPlan && agent === approvedPlan.critic) {
     die(`D3: 이 계획은 ${approvedPlan.critic}가 비판했으므로 ${agent}로 실행하지 않습니다${why ? ` (${why})` : ''}. 다른 실행기로 돌리거나, 반대 모델로 다시 비판·승인하세요.`);
   }
-  const release = acquireLock(repo, 'run');
-  try {
-    let fallbackFrom = null;
-    let retryOf = null;
-    let runTask = task;
-    let lastOut = null;
-    for (;;) {
-      const out = await executeRun({ agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, planId: approvedPlan?.id || null, approval: approvedPlan?.approval || null, critic: approvedPlan?.critic || null, opts, task: runTask, reviewPoints, checks, protectedPaths, repo, cfg, timeoutMs, codex, codexVer });
-      lastOut = out;
-      if (out.fallback) {
-        ({ agent, why, fallbackFrom } = { agent: 'claude', why: `Codex가 run 도중 한도 도달 (${out.id})`, fallbackFrom: out.id });
-      } else if (out.handoff) {
-        // One retry per command: the retried run has retryOf set, so it never retries again.
-        ({ why, retryOf, runTask } = { why: `검증 실패로 재시도 (${out.id})`, retryOf: out.id, runTask: task + out.handoff });
-      } else {
-        break;
-      }
+  let fallbackFrom = null;
+  let retryOf = null;
+  let runTask = task;
+  let lastOut = null;
+  for (;;) {
+    const out = await executeRun({ recoveryFile, agent, why, fallbackFrom, retryOf, baseTask: runTask === task ? null : task, planId: approvedPlan?.id || null, approval: approvedPlan?.approval || null, critic: approvedPlan?.critic || null, opts, task: runTask, reviewPoints, checks, protectedPaths, repo, cfg, timeoutMs, codex, codexVer });
+    lastOut = out;
+    if (out.fallback) {
+      ({ agent, why, fallbackFrom } = { agent: 'claude', why: `Codex가 run 도중 한도 도달 (${out.id})`, fallbackFrom: out.id });
+    } else if (out.handoff) {
+      // One retry per command: the retried run has retryOf set, so it never retries again.
+      ({ why, retryOf, runTask } = { why: `검증 실패로 재시도 (${out.id})`, retryOf: out.id, runTask: task + out.handoff });
+    } else {
+      break;
     }
-    let autoCommitted = false;
-    if (approvedPlan && lastOut?.record && !lastOut.quotaStop) {
-      autoCommitted = await finishApprovedRun({ approvedPlan, record: lastOut.record, aiReview: lastOut.aiReview, repo });
-    }
-    return { id: lastOut?.id || null, autoCommitted };
-  } finally {
-    release();
   }
+  let autoCommitted = false;
+  if (approvedPlan && lastOut?.record && !lastOut.quotaStop) {
+    autoCommitted = await finishApprovedRun({ approvedPlan, record: lastOut.record, aiReview: lastOut.aiReview, repo });
+  }
+  // Leave the marker active on any exception, including failed plan or commit bookkeeping.
+  const attempt = readAttempt(recoveryFile, repo);
+  if (attempt?.status !== 'running' || attempt.pid !== process.pid || attempt.runId !== lastOut.id) {
+    die('실행 상태가 변경되어 완료 여부를 확인할 수 없습니다.');
+  }
+  writeJsonAtomic(recoveryFile, { ...attempt, status: 'completed', completedAt: new Date().toISOString() });
+  return { id: lastOut?.id || null, autoCommitted };
 }
 
 async function finishApprovedRun({ approvedPlan, record, aiReview, repo }) {
   const at = new Date().toISOString();
   const branch = tryGit(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-  const savePlanRun = (info) => fs.writeFileSync(path.join(approvedPlan.planDir, 'run.json'), JSON.stringify({ runId: record.id, at, ...info }, null, 2));
+  const savePlanRun = (info) => writeJsonAtomic(path.join(approvedPlan.planDir, 'run.json'), { runId: record.id, at, ...info });
   if (record.protectedChanged?.length) {
     savePlanRun({ autoAccepted: false, committed: false, reasons: ['보호 경로가 변경되었습니다 (D5).'] });
     return false;
@@ -783,19 +814,21 @@ async function finishApprovedRun({ approvedPlan, record, aiReview, repo }) {
     savePlanRun({ autoAccepted: false, committed: false, reasons: verdict.reasons });
     return false;
   }
-  const { commitCheck, commitRun, suggestedMessage } = await import('./ui.mjs');
-  const cc = commitCheck(record);
+  const history = loadHistory();
+  const cc = commitCheck(record, history);
   if (!cc.ok) {
     console.log('\n  자동 커밋 안전 검사 실패 → 사람 대기열 (jevcode ui):');
     for (const p of cc.problems) console.log(`    - ${p}`);
     savePlanRun({ autoAccepted: false, committed: false, reasons: cc.problems });
     return false;
   }
-  appendJsonl(REVIEWS, {
+  const review = {
     id: record.id, decision: 'accepted', cause: null,
     reason: `v0.7 자동 수락 (계획 ${approvedPlan.id})`, source: 'auto', at,
-  });
-  const cm = commitRun(record, suggestedMessage(record), { source: 'auto' });
+  };
+  appendJsonl(REVIEWS, review);
+  history.reviews.set(record.id, review);
+  const cm = commitRun(record, suggestedMessage(record), { source: 'auto', history });
   if (!cm.ok) {
     console.log('\n  자동 커밋 실패 → 리뷰 화면에서 확인하세요:');
     for (const p of cm.check.problems) console.log(`    - ${p}`);
@@ -811,10 +844,91 @@ async function finishApprovedRun({ approvedPlan, record, aiReview, repo }) {
   return true;
 }
 
+async function executeAgent({ agent, opts, repo, runDir, runTemp, stateDir, timeoutMs, codex, env, promptFile }) {
+  const eventsFile = path.join(runDir, 'events.jsonl');
+  const stderrFile = path.join(runDir, 'stderr.txt');
+  const lastMessageFile = path.join(runDir, 'last-message.txt');
+  let cancelled = false;
+  let child = null;
+  const onSigint = () => { cancelled = true; console.log('\n  cancelling...'); child?.kill(); };
+  process.on('SIGINT', onSigint);
+  let stopFollow, state, execMs;
+  try {
+    stopFollow = followEvents(eventsFile, agent);
+    const tExec = Date.now();
+    const command = agent === 'claude'
+      ? claudeCommand(claudeExe() || die('claude.exe not found on PATH'), opts['claude-model'] || process.env.JEVCODE_CLAUDE_MODEL)
+      : [codex, 'exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+        '--json', '--color', 'never', '-C', repo,
+        '-c', permArg(runTemp), '-c', 'default_permissions=jevcode-run', '-c', `windows.sandbox=${SANDBOX_MODE}`,
+        ...HERMETIC, '-c', skillsOffArg(),
+        '-c', `sqlite_home=${stateDir}`, '-c', `log_dir=${stateDir}`,
+        '-o', lastMessageFile, ...(opts.model ? ['-m', opts.model] : []), '-'];
+    ({ state } = await launch({
+      stateFile: path.join(runDir, 'launcher.json'),
+      timeoutMs, command, stdinFile: promptFile, stdoutFile: eventsFile, stderrFile, env, cwd: repo,
+      onSpawn: (c) => { child = c; },
+    }));
+    execMs = Date.now() - tExec;
+  } finally {
+    try { stopFollow?.(); }
+    finally { process.off('SIGINT', onSigint); }
+  }
+
+  const eventsText = fs.readFileSync(eventsFile, 'utf8');
+  const stderrText = fs.readFileSync(stderrFile, 'utf8');
+  const ev = agent === 'claude' ? summarizeClaudeEvents(eventsText, stderrText) : summarizeEvents(eventsText, stderrText);
+  if (agent === 'claude' && ev.result?.result) fs.writeFileSync(lastMessageFile, String(ev.result.result));
+  // quota_exhausted stays reserved until the provider signal is verified (design 6.2); candidates are recorded.
+  const executionOutcome = cancelled ? 'cancelled'
+    : state?.terminatedBy === 'timeout' ? 'timed_out'
+      : !state || state.activeProcesses > 0 ? 'unknown'
+        : ev.turnCompleted && state.mainExitCode === 0 ? 'completed' : 'failed';
+  return { state, ev, executionOutcome, cancelled, execMs, eventsFile, lastMessageFile };
+}
+
+function recordAutomaticActions({ id, agent, planId, autoFallback, quotaStop, protectedHit, protectedWhen, protectedRevert, autoRetry }) {
+  if (autoFallback) {
+    // Operational stop, not a judgement of the agent's work: recorded as an automatic rejection
+    // (source: 'auto') with the automatic revert, so the pending-run check lets the fallback start.
+    const at = new Date().toISOString();
+    appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'quota_or_rate_limit',
+      reason: 'Codex 사용 한도로 중단. 변경을 자동으로 되돌리고 같은 명령을 Claude로 다시 실행함', source: 'auto', at });
+    appendJsonl(REVERTS, { runId: id, restored: autoFallback.restored, removed: autoFallback.removed,
+      ...(autoFallback.backup ? { backup: autoFallback.backup } : {}), at, source: 'auto' });
+    console.log(`\n  → 변경 ${autoFallback.restored.length + autoFallback.removed.length}개를 되돌렸습니다. 같은 명령을 Claude로 다시 실행합니다.\n`);
+  }
+  if (quotaStop) {
+    const at = new Date().toISOString();
+    appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'quota_or_rate_limit',
+      reason: `${agent} 사용 한도로 중단. 변경을 자동으로 되돌리고 계획 ${planId} 승인은 유지함`, source: 'auto', at });
+    appendJsonl(REVERTS, { runId: id, restored: quotaStop.restored, removed: quotaStop.removed,
+      ...(quotaStop.backup ? { backup: quotaStop.backup } : {}), at, source: 'auto' });
+    console.log(`\n  → 변경 ${quotaStop.restored.length + quotaStop.removed.length}개를 되돌렸습니다. 계획 ${planId}는 승인 상태로 남습니다. 한도가 풀리면 jevcode plan run ${planId}${agent === 'claude' ? ' --agent claude' : ''}로 다시 실행하세요.\n`);
+  }
+  // D5 holds even when the revert failed: the run is rejected either way, never left to be accepted.
+  if (protectedHit.length) {
+    const at = new Date().toISOString();
+    appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'protected_changed', source: 'auto', at,
+      reason: `보호 경로(합격 검사)가 바뀜(${protectedWhen === 'run' ? '실행기' : '검증 명령'}): ${protectedHit.join(', ')}. `
+        + (protectedRevert ? '자동으로 되돌림' : protectedWhen === 'verify' ? '자동 되돌리기 실패, 보호 파일은 직접 복구해야 함' : '자동 되돌리기 실패, 파일은 리뷰 화면에서 되돌려야 함') });
+    if (protectedRevert) appendJsonl(REVERTS, { runId: id, restored: protectedRevert.restored, removed: protectedRevert.removed,
+      ...(protectedRevert.backup ? { backup: protectedRevert.backup } : {}), at, source: 'auto' });
+  }
+  if (autoRetry) {
+    const at = new Date().toISOString();
+    appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'verification_failed',
+      reason: '검증 실패. 변경을 자동으로 되돌리고 실패 내용을 붙여 한 번 다시 실행함', source: 'auto', at });
+    appendJsonl(REVERTS, { runId: id, restored: autoRetry.restored, removed: autoRetry.removed,
+      ...(autoRetry.backup ? { backup: autoRetry.backup } : {}), at, source: 'auto' });
+    console.log(`\n  → 검증 실패: 변경 ${autoRetry.restored.length + autoRetry.removed.length}개를 되돌렸습니다. 실패 내용을 붙여 한 번 다시 실행합니다.\n`);
+  }
+}
+
 // One agent run: snapshot, execute, record, verify, AI review. Returns { fallback: true } when Codex
 // stopped on its usage limit and the tree was restored so Claude can take the same task, and
 // { handoff } when verification failed and the tree was restored for one retry with that text.
-async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask = null, planId = null, approval = null, critic = null, opts, task, reviewPoints = [], checks = [], protectedPaths = [], repo, cfg, timeoutMs, codex, codexVer }) {
+async function executeRun({ recoveryFile, agent, why, fallbackFrom, retryOf = null, baseTask = null, planId = null, approval = null, critic = null, opts, task, reviewPoints = [], checks = [], protectedPaths = [], repo, cfg, timeoutMs, codex, codexVer }) {
   const id = newRunId();
   const runDir = path.join(ROOT, 'runs', id);
   const runTemp = path.join(TEMP_ROOT, id);
@@ -830,9 +944,6 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     const fp0 = gitFingerprint(repo);
     const promptFile = path.join(runDir, 'prompt.txt');
     fs.writeFileSync(promptFile, approvedPlanPreamble(approval) + task);
-    const eventsFile = path.join(runDir, 'events.jsonl');
-    const stderrFile = path.join(runDir, 'stderr.txt');
-    const lastMessageFile = path.join(runDir, 'last-message.txt');
 
     console.log(`run ${id} in ${repo}${opts.tag ? ` [${opts.tag}]` : ''}`);
     console.log(`  agent: ${agent}${agent === 'claude' ? ' (파일 도구만, 셸·웹 없음)' : ''}${why ? `  ← ${why}` : ''}`);
@@ -843,38 +954,13 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     if (checks.length || protectedPaths.length) console.log(`  합격 검사 ${checks.length}개, 보호 경로 ${protectedPaths.length}개 (실행기에는 보내지 않음)`);
     const localServers = await localServerWarnings();
     for (const w of localServers) console.log(`  ! ${w}`);
-    let cancelled = false;
-    let child = null;
-    const onSigint = () => { cancelled = true; console.log('\n  cancelling...'); child?.kill(); };
-    process.on('SIGINT', onSigint);
-    const stopFollow = followEvents(eventsFile, agent);
-    const tExec = Date.now();
-    const command = agent === 'claude'
-      ? claudeCommand(claudeExe() || die('claude.exe not found on PATH'), opts['claude-model'] || process.env.JEVCODE_CLAUDE_MODEL)
-      : [codex, 'exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
-        '--json', '--color', 'never', '-C', repo,
-        '-c', permArg(runTemp), '-c', 'default_permissions=jevcode-run', '-c', `windows.sandbox=${SANDBOX_MODE}`,
-        ...HERMETIC, '-c', skillsOffArg(),
-        '-c', `sqlite_home=${stateDir}`, '-c', `log_dir=${stateDir}`,
-        '-o', lastMessageFile, ...(opts.model ? ['-m', opts.model] : []), '-'];
-    const { state } = await launch({
-      stateFile: path.join(runDir, 'launcher.json'),
-      timeoutMs, command, stdinFile: promptFile, stdoutFile: eventsFile, stderrFile, env, cwd: repo,
-      onSpawn: (c) => { child = c; },
+    writeJsonAtomic(recoveryFile, {
+      status: 'running', runId: id, planId, repo, agent, pid: process.pid, startedAt: new Date(t0).toISOString(),
+      startTree, startHead: tryGit(repo, ['rev-parse', '--verify', 'HEAD']) || null, retryOf, fallbackFrom,
     });
-    const execMs = Date.now() - tExec;
-    stopFollow();
-    process.off('SIGINT', onSigint);
-
-    const eventsText = fs.readFileSync(eventsFile, 'utf8');
-    const stderrText = fs.readFileSync(stderrFile, 'utf8');
-    const ev = agent === 'claude' ? summarizeClaudeEvents(eventsText, stderrText) : summarizeEvents(eventsText, stderrText);
-    if (agent === 'claude' && ev.result?.result) fs.writeFileSync(lastMessageFile, String(ev.result.result));
-    // quota_exhausted stays reserved until the provider signal is verified (design 6.2); candidates are recorded.
-    const executionOutcome = cancelled ? 'cancelled'
-      : state?.terminatedBy === 'timeout' ? 'timed_out'
-        : !state || state.activeProcesses > 0 ? 'unknown'
-          : ev.turnCompleted && state.mainExitCode === 0 ? 'completed' : 'failed';
+    const { state, ev, executionOutcome, cancelled, execMs, eventsFile, lastMessageFile } = await executeAgent({
+      agent, opts, repo, runDir, runTemp, stateDir, timeoutMs, codex, env, promptFile,
+    });
     const hitLimit = !cancelled && executionOutcome !== 'completed' && ev.quotaCandidates.length > 0;
     const limit = hitLimit ? markQuota(agent, id, ev.quotaCandidates, ev.rateLimit) : null;
     if (limit) console.log(`  ! ${agent} 사용 한도 도달 (${hhmm(limit.until)}까지로 기록)`);
@@ -1011,41 +1097,7 @@ async function executeRun({ agent, why, fallbackFrom, retryOf = null, baseTask =
     fs.rmSync(stateDir, { recursive: true, force: true });
     printRun(record, verification);
 
-    if (autoFallback) {
-      // Operational stop, not a judgement of the agent's work: recorded as an automatic rejection
-      // (source: 'auto') with the automatic revert, so the pending-run check lets the fallback start.
-      const at = new Date().toISOString();
-      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'quota_or_rate_limit',
-        reason: 'Codex 사용 한도로 중단. 변경을 자동으로 되돌리고 같은 명령을 Claude로 다시 실행함', source: 'auto', at });
-      appendJsonl(REVERTS, { runId: id, restored: autoFallback.restored, removed: autoFallback.removed,
-        ...(autoFallback.backup ? { backup: autoFallback.backup } : {}), at, source: 'auto' });
-      console.log(`\n  → 변경 ${autoFallback.restored.length + autoFallback.removed.length}개를 되돌렸습니다. 같은 명령을 Claude로 다시 실행합니다.\n`);
-    }
-    if (quotaStop) {
-      const at = new Date().toISOString();
-      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'quota_or_rate_limit',
-        reason: `${agent} 사용 한도로 중단. 변경을 자동으로 되돌리고 계획 ${planId} 승인은 유지함`, source: 'auto', at });
-      appendJsonl(REVERTS, { runId: id, restored: quotaStop.restored, removed: quotaStop.removed,
-        ...(quotaStop.backup ? { backup: quotaStop.backup } : {}), at, source: 'auto' });
-      console.log(`\n  → 변경 ${quotaStop.restored.length + quotaStop.removed.length}개를 되돌렸습니다. 계획 ${planId}는 승인 상태로 남습니다. 한도가 풀리면 jevcode plan run ${planId}${agent === 'claude' ? ' --agent claude' : ''}로 다시 실행하세요.\n`);
-    }
-    // D5 holds even when the revert failed: the run is rejected either way, never left to be accepted.
-    if (protectedHit.length) {
-      const at = new Date().toISOString();
-      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'protected_changed', source: 'auto', at,
-        reason: `보호 경로(합격 검사)가 바뀜(${protectedWhen === 'run' ? '실행기' : '검증 명령'}): ${protectedHit.join(', ')}. `
-          + (protectedRevert ? '자동으로 되돌림' : protectedWhen === 'verify' ? '자동 되돌리기 실패, 보호 파일은 직접 복구해야 함' : '자동 되돌리기 실패, 파일은 리뷰 화면에서 되돌려야 함') });
-      if (protectedRevert) appendJsonl(REVERTS, { runId: id, restored: protectedRevert.restored, removed: protectedRevert.removed,
-        ...(protectedRevert.backup ? { backup: protectedRevert.backup } : {}), at, source: 'auto' });
-    }
-    if (autoRetry) {
-      const at = new Date().toISOString();
-      appendJsonl(REVIEWS, { id, decision: 'rejected', cause: 'verification_failed',
-        reason: '검증 실패. 변경을 자동으로 되돌리고 실패 내용을 붙여 한 번 다시 실행함', source: 'auto', at });
-      appendJsonl(REVERTS, { runId: id, restored: autoRetry.restored, removed: autoRetry.removed,
-        ...(autoRetry.backup ? { backup: autoRetry.backup } : {}), at, source: 'auto' });
-      console.log(`\n  → 검증 실패: 변경 ${autoRetry.restored.length + autoRetry.removed.length}개를 되돌렸습니다. 실패 내용을 붙여 한 번 다시 실행합니다.\n`);
-    }
+    recordAutomaticActions({ id, agent, planId, autoFallback, quotaStop, protectedHit, protectedWhen, protectedRevert, autoRetry });
 
     // Shadow decisions (opt-in, JEVCODE_SHADOW): recorded only. The bounded state is kept so
     // providers can be backfilled later with `jevcode decide`.
@@ -1097,7 +1149,7 @@ async function aiReview({ agent, record, runDir, repo, runTemp, codex }) {
     result = await reviewRun({
       reviewer, runDir, record, verification, exes: { claude, codex },
       model: process.env.JEVCODE_REVIEWER_MODEL || null,
-      hermetic: ['-c', `windows.sandbox=${SANDBOX_MODE}`, ...HERMETIC, '-c', skillsOffArg(), '-c', `sqlite_home=${reviewState}`, '-c', `log_dir=${reviewState}`],
+      hermetic: reviewHermeticArgs(reviewState),
       launch: (command, files) => launch({ ...files, timeoutMs: 10 * 60000, command, env, cwd: repo }),
     });
   } finally {
@@ -1143,33 +1195,35 @@ function printRun(r, verificationWithTail) {
   console.log(`\n review: jevcode review ${r.id} accept|reject [--cause <cause>] [reason]`);
 }
 
-function withReviews(runs) {
-  const reviews = new Map(readJsonl(REVIEWS).map((v) => [v.id, v]));
-  return runs.map((r) => (reviews.has(r.id) ? { ...r, acceptanceStatus: reviews.get(r.id).decision, review: reviews.get(r.id) } : r));
-}
-
-function findRun(id) {
-  const matches = withReviews(readJsonl(RUNS)).filter((r) => r.id.startsWith(id));
+function findRun(id, history = loadHistory()) {
+  const matches = withReviews(history).filter((r) => r.id.startsWith(id));
   if (matches.length !== 1) die(matches.length ? `ambiguous id ${id}` : `no run ${id}`);
   return matches[0];
 }
 
 function cmdLog(argv) {
   const n = +(argv[0] || 15);
-  const runs = withReviews(readJsonl(RUNS)).slice(-n);
-  for (const r of runs) {
+  const history = loadHistory();
+  const runs = withReviews(history).slice(-n);
+  const states = runStates(history, runs);
+  for (const row of runs) {
+    const r = displayRun(row);
     const tokens = r.usage ? `${fmtN(r.usage.input)}/${fmtN(r.usage.output)}` : '-';
     console.log([
       r.id, path.basename(r.repo).padEnd(14).slice(0, 14), (r.tag || '').padEnd(10).slice(0, 10),
       r.executionOutcome.padEnd(9), r.verificationStatus.padEnd(8), r.policyStatus.padEnd(8),
-      `${r.delta.length}f`.padStart(4), tokens.padStart(15), r.acceptanceStatus,
+      `${r.delta.length}f`.padStart(4), tokens.padStart(15), r.acceptanceStatus, states.get(r.id).nextAction,
     ].join('  '));
   }
 }
 
 function cmdShow(argv) {
-  const r = findRun(argv[0] || die('usage: jevcode show <id>'));
+  const history = loadHistory();
+  const row = findRun(argv[0] || die('usage: jevcode show <id>'), history);
+  const r = displayRun(row);
+  const state = runStates(history, [row]).get(row.id);
   printRun(r);
+  console.log(' next:', state.nextAction, state.reason);
   console.log(`\n task: ${r.task.split('\n')[0].slice(0, 200)}`);
   for (const c of r.commands) console.log(`   $ ${c.command.slice(0, 140)} -> exit ${c.exit}`);
   for (const q of r.quotaSignalCandidates || []) console.log(`   ? ${q}`);
@@ -1185,12 +1239,16 @@ function cmdReview(argv) {
   const [id, decision, ...reason] = rest;
   if (!['accept', 'reject'].includes(decision)) die(`usage: jevcode review <id> accept|reject [--cause <${CAUSES.join('|')}>] [reason]`);
   if (opts.cause && !CAUSES.includes(opts.cause)) die(`unknown cause ${opts.cause}; one of ${CAUSES.join(', ')}`);
-  const r = findRun(id);
-  appendJsonl(REVIEWS, {
-    id: r.id, decision: decision === 'accept' ? 'accepted' : 'rejected', cause: opts.cause || null,
-    reason: reason.join(' ') || null, source: 'cli', at: new Date().toISOString(),
-  });
-  console.log(`${r.id}: ${decision}ed`);
+  const { repo } = findRun(id);
+  return withRepoLock(repo, 'review-' + id, () => {
+    const r = findRun(id);
+    if (r.repo !== repo) die('실행 기록의 저장소가 변경되었습니다.');
+    appendJsonl(REVIEWS, {
+      id: r.id, decision: decision === 'accept' ? 'accepted' : 'rejected', cause: opts.cause || null,
+      reason: reason.join(' ') || null, source: 'cli', at: new Date().toISOString(),
+    });
+    console.log(`${r.id}: ${decision}ed`);
+  }, { reviewOnly: true });
 }
 
 async function cmdDecide(argv) {
@@ -1214,11 +1272,14 @@ function cmdBypass(argv) {
 }
 
 function cmdStats() {
-  const runs = withReviews(readJsonl(RUNS));
+  const runs = withReviews(loadHistory());
   const bypasses = readJsonl(BYPASSES).length;
   const count = (key) => runs.reduce((m, r) => ((m[r[key]] = (m[r[key]] || 0) + 1), m), {});
   const withUsage = runs.filter((r) => r.usage);
-  const avg = (xs) => (xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null);
+  const avg = (values) => {
+    const xs = values.filter(Number.isFinite);
+    return xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null;
+  };
   console.log(`runs: ${runs.length}   bypasses: ${bypasses}   bypass ratio: ${runs.length + bypasses ? Math.round((100 * bypasses) / (runs.length + bypasses)) : 0}%`);
   console.log(`execution:    ${JSON.stringify(count('executionOutcome'))}`);
   console.log(`verification: ${JSON.stringify(count('verificationStatus'))}`);
@@ -1227,7 +1288,7 @@ function cmdStats() {
   // Claude runs have a different agent and a weaker isolation; evaluate them apart from Codex.
   console.log(`agent:        ${JSON.stringify(runs.reduce((m, r) => ((m[r.agent || 'codex'] = (m[r.agent || 'codex'] || 0) + 1), m), {}))}`);
   console.log(`avg tokens:   in ${fmtN(avg(withUsage.map((r) => r.usage.input)))}, cached ${fmtN(avg(withUsage.map((r) => r.usage.cachedInput)))}, out ${fmtN(avg(withUsage.map((r) => r.usage.output)))}`);
-  console.log(`avg time:     exec ${fmtMs(avg(runs.map((r) => r.durations.execMs)))}, verify ${fmtMs(avg(runs.map((r) => r.durations.verifyMs)))}, overhead ${fmtMs(avg(runs.map((r) => r.durations.overheadMs)))}`);
+  console.log(`avg time:     exec ${fmtMs(avg(runs.map((r) => r.durations?.execMs)))}, verify ${fmtMs(avg(runs.map((r) => r.durations?.verifyMs)))}, overhead ${fmtMs(avg(runs.map((r) => r.durations?.overheadMs)))}`);
   const tags = [...new Set(runs.map((r) => r.tag).filter(Boolean))];
   for (const tag of tags) {
     const t = withUsage.filter((r) => r.tag === tag);
@@ -1235,7 +1296,7 @@ function cmdStats() {
   }
 }
 
-function findPlan(id) {
+function locatePlan(id) {
   const plansRoot = path.join(ROOT, 'plans');
   const entries = fs.existsSync(plansRoot)
     ? fs.readdirSync(plansRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name.startsWith(id)).map((e) => e.name)
@@ -1245,14 +1306,31 @@ function findPlan(id) {
   const checkFile = path.join(planDir, 'check.json');
   const taskFile = path.join(planDir, 'task.md');
   if (!fs.existsSync(checkFile) || !fs.existsSync(taskFile)) die(`계획 기록이 손상되었습니다: ${planDir}`);
+  const checkRecord = JSON.parse(fs.readFileSync(checkFile, 'utf8'));
+  return { id: entries[0], planDir, taskFile, checkRecord };
+}
+
+function withPlanLock(id, operation, action) {
+  const found = locatePlan(id);
+  const repo = found.checkRecord.repo;
+  if (!fs.existsSync(repo)) die(`저장소 경로가 없습니다: ${repo}`);
+  return withRepoLock(repo, operation + '-' + found.id, () => {
+    const plan = findPlan(found.id);
+    if (plan.checkRecord.repo !== repo) die('계획 기록의 저장소가 변경되었습니다.');
+    return action(plan);
+  });
+}
+
+function findPlan(id) {
+  const found = locatePlan(id);
+  const { planDir, taskFile } = found;
   const taskRaw = fs.readFileSync(taskFile, 'utf8');
   const readOpt = (name) => {
     const f = path.join(planDir, name);
     return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null;
   };
   return {
-    id: entries[0], planDir, taskRaw, plan: splitTask(taskRaw),
-    checkRecord: JSON.parse(fs.readFileSync(checkFile, 'utf8')),
+    ...found, taskRaw, plan: splitTask(taskRaw),
     critiqueRecord: readOpt('critique.json'),
     approvalRecord: readOpt('approval.json'),
     runRecord: readOpt('run.json'),
@@ -1279,22 +1357,27 @@ async function cmdPlan(argv) {
   const { rest } = parseArgs(restArgs, {});
   const [file] = rest;
   if (sub !== 'check' || !file) die('usage: jevcode plan check <file> | critique <id> | approve <id> [--auto-play] | list [--all] | run <id>|--all');
-  const plan = splitTask(fs.readFileSync(file, 'utf8'));
   const repo = repoRoot();
+  const id = newRunId();
+  return withRepoLock(repo, 'plan-' + id, () => checkPlan(repo, file, id));
+}
+
+async function checkPlan(repo, file, id) {
+  requireSettledAttempt(repo);
+  const taskRaw = fs.readFileSync(file, 'utf8');
+  const plan = splitTask(taskRaw);
   const cfg = readConfig()[repoKey(repo)] || { timeoutMin: 30 };
   const { bad, untracked } = checkProtectedRules(repo, plan.protected);
   const codex = plan.checks.length ? codexExe() : null;
   if (plan.checks.length && !codex) die('Codex CLI 없음: 합격 검사를 격리 없이 돌리지 않으므로 계획을 검사할 수 없습니다.');
   if (codex) checkSandboxGate(codex, codexVersion(codex));
-  const id = newRunId();
   const planDir = path.join(ROOT, 'plans', id);
   const runTemp = path.join(TEMP_ROOT, `plan-${id}`);
   fs.mkdirSync(planDir, { recursive: true });
-  fs.copyFileSync(file, path.join(planDir, 'task.md'));
+  fs.writeFileSync(path.join(planDir, 'task.md'), taskRaw, 'utf8');
   let results = [];
   let treeChanged = [];
   if (plan.checks.length) {
-    const release = acquireLock(repo, `plan-${id}`);
     try {
       fs.mkdirSync(runTemp, { recursive: true });
       const before = snapshotTree(repo, planDir);
@@ -1307,7 +1390,6 @@ async function cmdPlan(argv) {
         if (!restoreToTree(repo, planDir, before)) console.log('  ! 되돌리기 실패: 작업 트리를 직접 확인하세요.');
       }
     } finally {
-      release();
       fs.rmSync(runTemp, { recursive: true, force: true });
     }
   }
@@ -1331,17 +1413,21 @@ async function cmdPlan(argv) {
 }
 
 async function cmdPlanCritique(argv) {
-  const { opts, rest } = parseArgs(argv, { agent: 'value', model: 'value', 'local-preflight': 'bool' });
+  const { opts, rest } = parseArgs(argv, { agent: 'value', critic: 'value', model: 'value', 'local-preflight': 'bool' });
   const [id] = rest;
-  if (!id || rest.length > 1 || id.startsWith('-')) die('usage: jevcode plan critique <plan-id> [--agent codex|claude] [--model m] [--local-preflight]');
+  if (!id || rest.length > 1 || id.startsWith('-')) die('usage: jevcode plan critique <plan-id> [--agent codex|claude] [--critic claude|codex|agy] [--model m] [--local-preflight]');
   const agent = opts.agent || 'codex';
   if (!['codex', 'claude'].includes(agent)) die('--agent takes codex or claude');
-  const { planDir, checkRecord, plan } = findPlan(id);
+  if (opts.critic && !CRITIC_MODELS.includes(opts.critic)) die('--critic takes claude, codex or agy');
+  if (opts.critic === agent) die(`D3: 실행기(${agent})와 같은 모델로는 계획을 비판하지 않습니다 (--critic ${opts.critic}).`);
+  if (opts.critic === 'agy' && opts.model && !isGeminiModel(opts.model)) die(`D3: agy 비판에는 Gemini 모델(gemini-*)만 씁니다 (--model ${opts.model}).`);
+  return withPlanLock(id, 'critique', (found) => critiqueLocked(found, agent, opts));
+}
+
+async function critiqueLocked({ planDir, checkRecord, plan }, agent, opts) {
   if (!checkRecord.ok) die(`계획 형식 검사(jevcode plan check)를 통과한 계획만 비판할 수 있습니다: ${checkRecord.id}`);
-  if (!fs.existsSync(checkRecord.repo)) die(`저장소 경로가 없습니다: ${checkRecord.repo}`);
   const preflight = opts['local-preflight'] || process.env.JEVCODE_LOCAL_PREFLIGHT === '1';
   if (preflight && !process.env.JEVCODE_LOCAL_MODEL) die('로컬 사전 거르기(--local-preflight / JEVCODE_LOCAL_PREFLIGHT=1)에는 JEVCODE_LOCAL_MODEL이 필요합니다.');
-  const release = acquireLock(checkRecord.repo, `critique-${checkRecord.id}`);
   const startedAt = Date.now();
   const file = path.join(planDir, 'critique-progress.json');
   const progress = (stage, error) => {
@@ -1366,8 +1452,6 @@ async function cmdPlanCritique(argv) {
     progress('failed', String(e.message || e).slice(0, 500));
     console.error(`jevcode: ${e.message || e}`);
     process.exitCode = 1;
-  } finally {
-    release();
   }
 }
 
@@ -1391,24 +1475,32 @@ async function runPlanCritique({ agent, opts, planDir, checkRecord, plan, prefli
       return 1;
     }
     progress('cloud');
-    console.log('  로컬 단독 통과는 인정하지 않으므로 반대 클라우드 모델로 최종 비판합니다.');
+    console.log('  로컬 단독 통과는 인정하지 않으므로 클라우드 비판 모델(반대 모델, 없으면 agy)로 최종 비판합니다.');
   }
 
   const claude = claudeExe();
   const codex = codexExe();
+  const agy = whereExe('agy');
   const other = agent === 'codex' ? 'claude' : 'codex';
-  const usable = (name) => (name === 'claude' ? !!claude && !quotaActive('claude') : name === 'codex' ? !!codex && !quotaActive('codex') : false);
-  const critic = chooseCritic(agent, usable);
+  const usable = (name) => (name === 'claude' ? !!claude && !quotaActive('claude') : name === 'codex' ? !!codex && !quotaActive('codex') : name === 'agy' ? !!agy : false);
+  const want = opts.critic || null;
+  const critic = chooseCritic(agent, usable, want);
+  const limit = quotaActive(other);
+  const otherWhy = limit ? `${hhmm(limit.until)}까지 사용 한도 상태` : '실행 파일 없음';
   if (!critic) {
-    const limit = quotaActive(other);
-    if (limit) throw new Error(`계획 비판 모델(${other})이 ${hhmm(limit.until)}까지 사용 한도 상태입니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
-    throw new Error(`계획 비판 모델(${other})의 실행 파일을 찾지 못했습니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
+    if (want) throw new Error(`지정한 계획 비판 모델(${want})을 쓸 수 없습니다 (${want === 'agy' ? '실행 파일 없음' : want === other ? otherWhy : '사용 불가'}). --critic을 빼면 쓸 수 있는 다른 비판 모델로 넘어갑니다.`);
+    throw new Error(`계획 비판 모델(${other})을 쓸 수 없고(${otherWhy}) agy(Antigravity CLI)도 찾지 못했습니다. D3 규칙상 실행기(${agent})와 같은 모델로는 비판하지 않습니다.`);
+  }
+  const model = critic === 'agy' ? agyModel(opts.model) : opts.model || null;
+  if (critic === 'agy') {
+    const ignored = opts.model && opts.model !== model ? ` (--model ${opts.model}은 Gemini가 아니라 무시)` : '';
+    console.log(`  ${want ? '' : `계획 비판 모델(${other})을 쓸 수 없어(${otherWhy}) `}agy(${model})로 비판합니다${ignored}. 계획과 넣은 검사·보호 파일 내용이 Google(Antigravity)로 전송됩니다.`);
   }
   const rejectReview = (message) => { throw new Error(message); };
   ensureLauncher(rejectReview);
   if (critic === 'codex') checkSandboxGate(codex, codexVersion(codex), rejectReview);
 
-  console.log(`plan critique ${checkRecord.id} (executor: ${agent}, critic: ${critic}${opts.model ? ` ${opts.model}` : ''})...`);
+  console.log(`plan critique ${checkRecord.id} (executor: ${agent}, critic: ${critic}${model ? ` ${model}` : ''})...`);
   const runTemp = path.join(TEMP_ROOT, `critique-${checkRecord.id}`);
   const critiqueState = path.join(planDir, 'critique-state');
   fs.mkdirSync(runTemp, { recursive: true });
@@ -1417,10 +1509,12 @@ async function runPlanCritique({ agent, opts, planDir, checkRecord, plan, prefli
   let result;
   try {
     result = await critiquePlan({
-      critic, agent, planDir, plan, checkRecord, exes: { claude, codex },
-      model: opts.model || null, localPreflight,
-      hermetic: ['-c', `windows.sandbox=${SANDBOX_MODE}`, ...HERMETIC, '-c', skillsOffArg(), '-c', `sqlite_home=${critiqueState}`, '-c', `log_dir=${critiqueState}`],
-      launch: (command, files) => launch({ ...files, timeoutMs: CRITIQUE_TIMEOUT_MS, command, env, cwd: checkRecord.repo }),
+      critic, agent, planDir, plan, checkRecord, exes: { claude, codex, agy },
+      model, localPreflight,
+      repo: checkRecord.repo, isTracked: (p) => isTracked(checkRecord.repo, p), timeoutSec: CRITIQUE_TIMEOUT_MS / 1000 - 30,
+      hermetic: reviewHermeticArgs(critiqueState),
+      // agy gets the empty temp dir, so it has no repo to roam; its check sources are inlined.
+      launch: (command, files) => launch({ ...files, timeoutMs: CRITIQUE_TIMEOUT_MS, command, env, cwd: critic === 'agy' ? runTemp : checkRecord.repo }),
     });
   } finally {
     fs.rmSync(critiqueState, { recursive: true, force: true });
@@ -1439,7 +1533,10 @@ function cmdPlanApprove(argv) {
   const { opts, rest } = parseArgs(argv, { 'auto-play': 'bool' });
   const [id] = rest;
   if (!id || rest.length > 1 || id.startsWith('-')) die('usage: jevcode plan approve <plan-id> [--auto-play]');
-  const { planDir, checkRecord, critiqueRecord, taskRaw } = findPlan(id);
+  return withPlanLock(id, 'approve', (found) => approveLocked(found, opts));
+}
+
+function approveLocked({ planDir, checkRecord, critiqueRecord, taskRaw }, opts) {
   let approval;
   try {
     approval = approvePlan({ planDir, checkRecord, critiqueRecord, taskText: taskRaw, autoPlay: !!opts['auto-play'] });
@@ -1470,6 +1567,7 @@ async function cmdPlanRun(argv) {
   if (allIdx !== -1) {
     const pass = argv.filter((_, i) => i !== allIdx);
     const repo = repoRoot();
+    requireSettledAttempt(repo);
     const queue = listPlans(path.join(ROOT, 'plans'), repo).filter((p) => p.status === 'approved');
     if (!queue.length) { console.log('대기 중인 승인 계획이 없습니다.'); return; }
     console.log(`승인된 계획 ${queue.length}개를 순서대로 실행합니다...`);
@@ -1492,13 +1590,18 @@ async function cmdPlanRun(argv) {
 
 const [command, ...argv] = process.argv.slice(2);
 const commands = {
-  init: cmdInit, run: cmdRun, log: cmdLog, show: cmdShow, review: cmdReview, bypass: cmdBypass,
+  init: cmdInit, run: cmdRun, recover: cmdRecover, log: cmdLog, show: cmdShow, review: cmdReview, bypass: cmdBypass,
   stats: cmdStats, decide: cmdDecide, plan: cmdPlan,
   ui: async () => (await import('./ui.mjs')).start(),
   'check-unity': cmdCheckUnity,
 };
 if (!commands[command]) {
-  console.log('usage: jevcode init|run|plan check|critique|approve|list|run|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
+  console.log('usage: jevcode init|run|recover|plan check|critique|approve|list|run|log|show|review|decide|bypass|stats|ui|check-unity  (see header of jevcode.mjs)');
   process.exit(command ? 1 : 0);
 }
-await commands[command](argv);
+try {
+  await commands[command](argv);
+} catch (e) {
+  if (e instanceof RepositoryBusy) die(e.message);
+  throw e;
+}

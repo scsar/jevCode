@@ -34,7 +34,7 @@
   [hidden] { display: none !important; }
   main { display: grid; grid-template-columns: minmax(280px, 380px) minmax(0, 1fr); min-height: calc(100vh - 53px); }
   .split-list { border-right: 1px solid var(--line); overflow-y: auto; max-height: calc(100vh - 53px); }
-  .filters { display: flex; gap: 6px; padding: 10px; border-bottom: 1px solid var(--line); }
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px; border-bottom: 1px solid var(--line); }
   .item { padding: 10px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
   .item:hover { background: var(--soft); }
   .item.active { background: var(--soft); box-shadow: inset 3px 0 0 var(--accent); }
@@ -96,7 +96,8 @@
     <button id="runsTab" class="sel" aria-pressed="true" aria-controls="runsView">실행 리뷰</button>
     <button id="plansTab" aria-pressed="false" aria-controls="plansView">계획 검토</button>
   </nav>
-  <span class="pill" data-run-only>대기 <b id="pendingCount">-</b></span>
+  <span class="pill" data-run-only>처리 대기 <b id="blockedCount">-</b></span>
+  <span class="pill" data-run-only>리뷰 대기 <b id="pendingCount">-</b></span>
   <span class="pill" data-run-only>실행 <b id="runCount">-</b></span>
   <span class="spacer"></span>
   <button id="bypassBtn" data-run-only title="jevcode를 거치지 않고 실행기를 직접 쓴 경우 기록">직접 사용 기록</button>
@@ -105,7 +106,8 @@
 <main id="runsView">
   <div id="list" class="split-list">
     <div class="filters">
-      <button data-filter="pending" class="sel">리뷰 대기</button>
+      <button data-filter="blocked" class="sel">처리 대기</button>
+      <button data-filter="pending">리뷰 대기</button>
       <button data-filter="all">전체</button>
     </div>
     <div id="items"></div>
@@ -162,7 +164,9 @@ const aiLine = (p) => (p ? `<div class="ai-evidence">${badge(AI[p.status] || [p.
 
 let meta = { causes: [], causeText: {} };
 let runs = [];
-let filter = 'pending';
+let filter = 'blocked';
+let listLoad = 0;
+let detailLoad = 0;
 let current = null;
 let view = 'runs';
 let selectedPlan = null;
@@ -268,16 +272,46 @@ async function loadPlanReviews() {
   }
 }
 
-async function loadList(selectId) {
-  runs = await api('/api/runs');
-  const pending = runs.filter((r) => !r.review);
-  document.getElementById('pendingCount').textContent = pending.length;
+function filteredRuns(rows, mode) {
+  if (mode === 'blocked') return rows.filter((r) => r.state.blocksRun);
+  if (mode === 'pending') return rows.filter((r) => r.state.reviewStatus === 'pending');
+  return rows;
+}
+
+function nextRunId(rows, mode, id) {
+  const shown = filteredRuns(rows, mode);
+  const index = rows.findIndex((r) => r.id === id);
+  return filteredRuns(rows.slice(index + 1), mode)[0]?.id || shown[0]?.id;
+}
+
+function actionBadge(state) {
+  const actions = {
+    review: ['리뷰 필요', 'b-warn'], commit: ['커밋 필요', 'b-warn'], revert: ['되돌리기 필요', 'b-warn'],
+    restore_protected: ['보호 파일 직접 복구', 'b-bad'], inspect: ['상태 확인 필요', 'b-bad'],
+  };
+  return actions[state.nextAction] ? badge(actions[state.nextAction]) : '';
+}
+
+async function loadList(selectId, { afterId, deepLink = false, failure } = {}) {
+  const request = ++listLoad;
+  const rows = await api('/api/runs');
+  if (request !== listLoad) return;
+  runs = rows;
+  document.getElementById('blockedCount').textContent = filteredRuns(runs, 'blocked').length;
+  document.getElementById('pendingCount').textContent = filteredRuns(runs, 'pending').length;
   document.getElementById('runCount').textContent = runs.length;
-  const shown = filter === 'pending' ? pending : runs;
+  if (deepLink && selectId && runs.some((r) => r.id === selectId && !r.state.blocksRun)) filter = 'all';
+  document.querySelectorAll('[data-filter]').forEach((b) => {
+    b.classList.toggle('sel', b.dataset.filter === filter);
+    b.setAttribute('aria-pressed', String(b.dataset.filter === filter));
+  });
+  const shown = filteredRuns(runs, filter);
+  if (afterId) selectId = nextRunId(runs, filter, afterId);
   document.getElementById('items').innerHTML = shown.length ? shown.map((r) => {
-    const reviewed = (r.review ? badge(r.review.decision === 'accepted' ? ['수락', 'b-ok'] : ['거절', 'b-bad']) : '')
-      + (r.commit ? badge([`커밋 ${r.commit.sha.slice(0, 7)}`, 'b-ok']) : '')
-      + (r.reverted ? badge(['되돌림', 'b-muted']) : '')
+    const reviewed = actionBadge(r.state)
+      + (r.state.reviewStatus === 'pending' ? '' : badge(r.state.reviewStatus === 'accepted' ? ['수락', 'b-ok'] : ['거절', 'b-bad']))
+      + (r.state.workspaceStatus === 'committed' ? badge([`커밋 ${r.commit.sha.slice(0, 7)}`, 'b-ok']) : '')
+      + (r.state.workspaceStatus === 'reverted' ? badge(['되돌림', 'b-muted']) : '')
       + (r.humanTasks && !r.review ? badge(['사람이 할 일', 'b-warn']) : '')
       + (r.aiFails ? badge([`AI 실패 ${r.aiFails}`, 'b-bad']) : '');
     const pr = r.shadow.jev?.answers?.review_priority?.value ?? r.shadow.rules?.answers?.review_priority?.value;
@@ -288,9 +322,12 @@ async function loadList(selectId) {
         <span>${esc(r.repo)}</span>${r.tag ? `<span>#${esc(r.tag)}</span>` : ''}<span>${r.files}파일</span>
         ${pr != null ? `<span title="shadow 판단 리뷰 우선순위">◆${PRIORITY[Math.round(pr)] || pr}</span>` : ''}
       </div></div>`;
-  }).join('') : `<div class="empty">${filter === 'pending' ? '리뷰할 실행이 없습니다.' : '실행 기록이 없습니다.'}</div>`;
+  }).join('') : `<div class="empty">${filter === 'blocked' ? '처리할 실행이 없습니다.' : filter === 'pending' ? '리뷰할 실행이 없습니다.' : '실행 기록이 없습니다.'}</div>`;
   document.querySelectorAll('#items .item').forEach((el) => el.onclick = () => openRun(el.dataset.id));
-  if (selectId) openRun(selectId);
+  if (selectId && (failure || shown.some((r) => r.id === selectId))) return openRun(selectId, failure);
+  ++detailLoad;
+  current = null;
+  document.getElementById('detail').innerHTML = '<div class="empty">왼쪽에서 실행을 선택하세요.</div>';
 }
 
 // Splits a unified patch into per-file chunks keyed by the post-change path (pre-change for deletions).
@@ -487,17 +524,22 @@ function renderAiSummary(rv, taskPoint) {
     ${taskPoint ? `<div style="margin-top:6px">${esc(taskPoint.text)}</div>${aiLine(taskPoint)}` : ''}</div>`;
 }
 
-async function openRun(id) {
+async function openRun(id, failure) {
+  const request = ++detailLoad;
   current = id;
   document.querySelectorAll('#items .item').forEach((el) => el.classList.toggle('active', el.dataset.id === id));
-  const { run, prompt, twins, review, aiReview, decisions, verificationTails, patch, hasRawEvents, dir } = await api(`/api/runs/${encodeURIComponent(id)}`);
+  const { run, state: runState, prompt, twins, review, aiReview, decisions, verificationTails, patch, hasRawEvents, dir } = await api(`/api/runs/${encodeURIComponent(id)}`);
+  if (request !== detailLoad) return;
   const aiByIndex = new Map((aiReview?.points || []).map((p) => [p.index, p]));
   const u = run.usage;
   const pointCommands = [];
   const failed = ['failed', 'timed_out', 'unknown'].includes(run.executionOutcome);
   document.getElementById('detail').innerHTML = `
     <section class="reviewbox">
-      <h2>리뷰 ${review ? `<span class="done">· ${review.decision === 'accepted' ? '수락' : '거절'}됨 (${esc(when(review.at))})</span>` : ''}</h2>
+      <h2>리뷰 ${runState.reviewStatus !== 'pending' ? `<span class="done">· ${review.decision === 'accepted' ? '수락' : '거절'}됨 (${esc(when(review.at))})</span>` : ''}</h2>
+      <div class="row">${actionBadge(runState)} <span>${esc(runState.reason)}</span></div>
+      ${runState.nextAction === 'restore_protected' ? `<pre>${esc(run.protectedChanged.join('\n'))}</pre>` : ''}
+      ${failure ? `<div role="alert" style="color:var(--bad)">리뷰는 저장했지만 Git 작업이 실패했습니다.<pre>${esc(failure.problems.join('\n'))}</pre></div>` : ''}
       ${renderAiSummary(aiReview, aiByIndex.get(-1))}
       ${run.reviewPoints?.length ? `<div class="checklist"><div class="row"><b>리뷰 포인트</b><span class="hint">AI 리뷰어가 항목마다 근거를 붙였다. AI 실패·확인 불가와 [Play] 항목만 직접 확인하면 된다</span></div>
         ${run.reviewPoints.map((p, i) => `<label><input type="checkbox" data-point="${i}"${review?.checklist?.[i] ? ' checked' : ''}><span>${renderPoint(p, pointCommands)}</span></label>${aiLine(aiByIndex.get(i))}`).join('')}</div>` : ''}
@@ -570,7 +612,7 @@ async function openRun(id) {
   const causeEl = document.getElementById('cause');
   // No prefill from any provider: the cause label must be the user's own call.
   causeEl.value = review?.cause || '';
-  document.getElementById('note').value = review?.reason || '';
+  document.getElementById('note').value = failure?.note ?? review?.reason ?? '';
   const paint = () => {
     document.querySelectorAll('[data-decision]').forEach((b) => b.className = b.dataset.decision === state.decision ? (state.decision === 'accepted' ? 'sel-ok' : 'sel-bad') : '');
   };
@@ -587,33 +629,47 @@ async function openRun(id) {
   });
   paint();
   const hint = document.getElementById('formHint');
-  const saveReview = async () => {
+  const saveReview = async (action = 'review', message) => {
     if (!state.decision) { hint.textContent = '수락 또는 거절을 선택하세요.'; return false; }
     if (state.decision === 'accepted' && !causeEl.value) causeEl.value = 'none';
-    await api(`/api/runs/${encodeURIComponent(run.id)}/review`, { method: 'POST', body: JSON.stringify({
-      decision: state.decision, cause: causeEl.value || null,
+    try {
+      return await api(`/api/runs/${encodeURIComponent(run.id)}/${action}`, { method: 'POST', body: JSON.stringify({
+        decision: state.decision, cause: causeEl.value || null, message,
+        note: document.getElementById('note').value,
+        ...(run.reviewPoints?.length ? { checklist: [...document.querySelectorAll('[data-point]')].map((c) => c.checked) } : {}) }) });
+    } catch (e) {
+      hint.textContent = e.message;
+      return false;
+    }
+  };
+  const showFailure = (result) => {
+    if (request !== detailLoad) return;
+    return loadList(id, { failure: {
+      problems: result.check.problems,
       note: document.getElementById('note').value,
-      ...(run.reviewPoints?.length ? { checklist: [...document.querySelectorAll('[data-point]')].map((c) => c.checked) } : {}) }) });
-    return true;
+      message: document.getElementById('commitMsg').value,
+    } });
   };
-  const goNext = async () => {
-    const next = runs.find((r) => !r.review && r.id !== run.id);
-    await loadList(next ? next.id : run.id);
-  };
+  const goNext = () => request === detailLoad && loadList(undefined, { afterId: run.id });
   document.getElementById('submit').onclick = async () => { if (await saveReview()) await goNext(); };
 
   // Accept-and-commit / reject-and-revert: only this run's files, only if unchanged since the run.
   const panel = document.getElementById('commitPanel');
+  if (['inspect', 'restore_protected'].includes(runState.nextAction)) {
+    panel.textContent = '위 안내에 따라 작업 상태를 확인한 뒤 새로고침하세요.';
+    return;
+  }
   const [check, rcheck] = await Promise.all([
     api(`/api/runs/${encodeURIComponent(run.id)}/commit-check`),
     api(`/api/runs/${encodeURIComponent(run.id)}/revert-check`),
   ]);
+  if (request !== detailLoad) return;
   if (check.committed) {
-    panel.innerHTML = `<span class="done">커밋됨</span> <code>${esc(check.committed.sha.slice(0, 8))}</code> ${esc(check.committed.message)} <span class="hint">(${esc(when(check.committed.at))}, push는 터미널에서)</span>`;
+    panel.innerHTML = `<span class="done">커밋됨</span> <code>${esc(String(check.committed.sha ?? '').slice(0, 8))}</code> ${esc(check.committed.message)} <span class="hint">(${esc(when(check.committed.at))}, push는 터미널에서)</span>`;
     return;
   }
   if (rcheck.reverted) {
-    panel.innerHTML = `<span class="done">되돌림</span> <span class="hint">(${esc(when(rcheck.reverted.at))}) 복원 ${rcheck.reverted.restored.length}개, 삭제 ${rcheck.reverted.removed.length}개</span>`;
+    panel.innerHTML = `<span class="done">되돌림</span> <span class="hint">(${esc(when(rcheck.reverted.at))}) 복원 ${rcheck.reverted.restored?.length ?? 0}개, 삭제 ${rcheck.reverted.removed?.length ?? 0}개</span>`;
     return;
   }
   const issueCell = (issue) => (issue ? `<span style="color:var(--bad)">${esc(issue)}</span>` : '');
@@ -627,7 +683,7 @@ async function openRun(id) {
     ${hasHumanTasks ? '<div class="hint" style="color:var(--warn)">⚠ 리뷰 요점에 "사람이 할 일"이 있습니다. 처리했는지 확인한 뒤 커밋하세요.</div>' : ''}
     ${fileRows ? `<table>${fileRows}</table>` : ''}
     ${check.problems.map((p) => `<div class="hint" style="color:var(--bad)">${esc(p)}</div>`).join('')}
-    <div class="row" style="margin-top:8px"><input id="commitMsg" style="flex:1; min-width:240px; border:1px solid var(--line); border-radius:6px; padding:5px 8px; background:var(--bg)" value="${esc(check.suggestedMessage)}">
+    <div class="row" style="margin-top:8px"><input id="commitMsg" style="flex:1; min-width:240px; border:1px solid var(--line); border-radius:6px; padding:5px 8px; background:var(--bg)" value="${esc(failure?.message ?? check.suggestedMessage)}">
       <button class="primary" id="commitBtn" ${check.ok ? '' : 'disabled'}>수락하고 커밋</button></div>
     <div class="hint">커밋 메시지 끝에 <code>Jevcode-Run: ${esc(run.id)}</code>가 붙습니다.</div>
     <div style="margin-top:12px; border-top:1px dashed var(--line); padding-top:10px">
@@ -643,13 +699,9 @@ async function openRun(id) {
     state.decision = 'rejected';
     syncCause();
     paint();
-    if (!(await saveReview())) return;
-    const result = await api(`/api/runs/${encodeURIComponent(run.id)}/revert`, { method: 'POST', body: '{}' });
-    if (!result.ok) {
-      hint.textContent = '리뷰는 저장했지만 되돌리지 못했습니다.';
-      panel.insertAdjacentHTML('beforeend', result.check.problems.map((p) => `<div class="hint" style="color:var(--bad)">${esc(p)}</div>`).join(''));
-      return;
-    }
+    const result = await saveReview('reject-and-revert');
+    if (!result) return;
+    if (!result.ok) return showFailure(result);
     await goNext();
   };
   const commitBtn = document.getElementById('commitBtn');
@@ -658,21 +710,16 @@ async function openRun(id) {
     state.decision = 'accepted';
     syncCause();
     paint();
-    if (!(await saveReview())) return;
-    const result = await api(`/api/runs/${encodeURIComponent(run.id)}/commit`, { method: 'POST', body: JSON.stringify({ message: document.getElementById('commitMsg').value }) });
-    if (!result.ok) {
-      hint.textContent = '리뷰는 저장했지만 커밋하지 못했습니다.';
-      panel.insertAdjacentHTML('beforeend', result.check.problems.map((p) => `<div class="hint" style="color:var(--bad)">${esc(p)}</div>`).join(''));
-      return;
-    }
+    const result = await saveReview('accept-and-commit', document.getElementById('commitMsg').value);
+    if (!result) return;
+    if (!result.ok) return showFailure(result);
     await goNext();
   };
 }
 
 document.querySelectorAll('[data-filter]').forEach((b) => b.onclick = () => {
   filter = b.dataset.filter;
-  document.querySelectorAll('[data-filter]').forEach((x) => x.className = x === b ? 'sel' : '');
-  loadList();
+  loadList(current);
 });
 function setView(next) {
   view = next;
@@ -699,7 +746,7 @@ document.getElementById('bypassSave').onclick = async () => {
   await api('/api/bypass', { method: 'POST', body: JSON.stringify({ note: document.getElementById('bypassNote').value }) });
   document.getElementById('bypassDialog').close();
 };
-(async () => { meta = await api('/api/meta'); await loadList(decodeURIComponent(location.hash.slice(1)) || undefined); })().catch((e) => {
+(async () => { meta = await api('/api/meta'); await loadList(decodeURIComponent(location.hash.slice(1)) || undefined, { deepLink: true }); })().catch((e) => {
   document.getElementById('detail').innerHTML = `<div class="empty">연결 실패: ${esc(e.message)}</div>`;
 });
 </script>

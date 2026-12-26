@@ -91,8 +91,14 @@ export function normalizeReview(raw, targets) {
 }
 
 // Reviewer commands. Claude gets read-only file tools; Codex runs in its read-only sandbox. Both
-// skip user config, MCP and session files the same way the agent runs do.
-export function reviewerCommand(reviewer, { exe, schemaFile, lastFile, model, hermetic = [], schema = SCHEMA }) {
+// skip user config, MCP and session files the same way the agent runs do. agy (plan critic only) runs
+// in plan mode, sandboxed, with no tool allowed; its stdin is one stream-json user event, and `-p=` must stay last and attached.
+export function reviewerCommand(reviewer, { exe, schemaFile, lastFile, model, hermetic = [], schema = SCHEMA, timeoutSec = 570 }) {
+  if (reviewer === 'agy') {
+    return [exe, '--input-format', 'stream-json', '--output-format', 'stream-json', '--mode', 'plan',
+      '--no-server', '--sandbox', '--settings', JSON.stringify({ toolPermission: 'request-review', permissions: { allow: [] } }),
+      '--json-schema', JSON.stringify(schema), '--print-timeout', `${timeoutSec}s`, ...(model ? ['--model', model] : []), '-p='];
+  }
   if (reviewer === 'claude') {
     return [exe, '-p', '--output-format', 'json', '--json-schema', JSON.stringify(schema),
       '--restricted', '--tools', 'Read', 'Glob', 'Grep', '--strict-mcp-config', '--no-session-persistence',
@@ -110,6 +116,14 @@ export function parseReviewerOutput(reviewer, { stdout, lastMessage }) {
     if (j.is_error) throw new Error(`claude: ${String(j.result || j.subtype).slice(0, 300)}`);
     const u = j.usage || {};
     return { raw: j.structured_output ?? JSON.parse(j.result), usage: { input: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), output: u.output_tokens || 0 } };
+  }
+  if (reviewer === 'agy') {
+    const events = stdout.split(/\r?\n/).map((l) => { try { return JSON.parse(l); } catch { return null; } });
+    const r = events.filter((e) => e?.event === 'result').at(-1)?.result;
+    if (!r) throw new Error('agy: no result event');
+    if (r.status !== 'SUCCESS' || !r.structured_output) throw new Error(`agy: ${String(r.error || r.status || 'no structured_output').slice(0, 300)}`);
+    const u = r.usage || {};
+    return { raw: r.structured_output, usage: { input: u.input_tokens || 0, output: u.output_tokens || 0 } };
   }
   return { raw: JSON.parse(lastMessage), usage: null };
 }
@@ -149,6 +163,22 @@ export function checkLauncherState(state) {
   if (state.mainExitCode !== 0) throw new Error(`exit ${state.mainExitCode ?? 'unknown'}`);
 }
 
+export async function invokeReviewer(reviewer, { prefix, stdinFile, schema, exes, model, hermetic, timeoutSec, launch }) {
+  const schemaFile = prefix + '-schema.json';
+  const lastFile = prefix + '-last.txt';
+  const stdoutFile = prefix + '.out.txt';
+  const stateFile = prefix + '.launcher.json';
+  for (const file of [lastFile, stdoutFile, stateFile]) fs.rmSync(file, { force: true });
+  fs.writeFileSync(schemaFile, JSON.stringify(schema), 'utf8');
+  const command = reviewerCommand(reviewer, { exe: exes[reviewer], schemaFile, lastFile, model, hermetic, schema, timeoutSec });
+  const { state } = await launch(command, { stdinFile, stdoutFile, stderrFile: prefix + '.err.txt', stateFile });
+  checkLauncherState(state);
+  return parseReviewerOutput(reviewer, {
+    stdout: fs.existsSync(stdoutFile) ? fs.readFileSync(stdoutFile, 'utf8') : '',
+    lastMessage: fs.existsSync(lastFile) ? fs.readFileSync(lastFile, 'utf8') : '',
+  });
+}
+
 // Never throws: a reviewer failure is recorded and every point stays 'unknown'.
 // `launch(command, files)` runs a command under the caller's Job Object and resolves with its state.
 export async function reviewRun({ reviewer, runDir, record, verification, exes, model, hermetic, launch }) {
@@ -168,20 +198,8 @@ export async function reviewRun({ reviewer, runDir, record, verification, exes, 
       got = await askLocal(prompt);
       result.model = got.model;
     } else {
-      const schemaFile = path.join(runDir, 'review-schema.json');
-      const lastFile = path.join(runDir, 'review-last.txt');
-      const stdoutFile = path.join(runDir, 'review.out.txt');
-      const stateFile = path.join(runDir, 'review.launcher.json');
-      fs.rmSync(lastFile, { force: true });
-      fs.rmSync(stdoutFile, { force: true });
-      fs.rmSync(stateFile, { force: true });
-      fs.writeFileSync(schemaFile, JSON.stringify(SCHEMA));
-      const command = reviewerCommand(reviewer, { exe: exes[reviewer], schemaFile, lastFile, model, hermetic });
-      const { state } = await launch(command, { stdinFile: promptFile, stdoutFile, stderrFile: path.join(runDir, 'review.err.txt'), stateFile });
-      checkLauncherState(state);
-      got = parseReviewerOutput(reviewer, {
-        stdout: fs.existsSync(stdoutFile) ? fs.readFileSync(stdoutFile, 'utf8') : '',
-        lastMessage: fs.existsSync(lastFile) ? fs.readFileSync(lastFile, 'utf8') : '',
+      got = await invokeReviewer(reviewer, {
+        prefix: path.join(runDir, 'review'), stdinFile: promptFile, schema: SCHEMA, exes, model, hermetic, launch,
       });
     }
     result.usage = got.usage;

@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { askLocal, checkLauncherState, parseReviewerOutput, reviewerCommand } from './review.mjs';
+import { askLocal, invokeReviewer } from './review.mjs';
 import { badProtectedRule, protectedHits } from './taskfile.mjs';
 
 // Words of a check command that look like repo files, e.g. `node checks/x.mjs` -> checks/x.mjs.
@@ -73,38 +73,60 @@ export const CRITIQUE_SCHEMA = {
   },
 };
 
-// D3: plan critique must use the *other* cloud model from the executor (never the same model or local).
-export function chooseCritic(agent, usable) {
+// Cloud models that may critique a plan. agy (Antigravity CLI, Gemini) never executes, so it never breaks D3.
+export const CRITIC_MODELS = ['claude', 'codex', 'agy'];
+
+// D3: plan critique never uses the executor's model (nor local). Default: the opposite cloud model,
+// then agy. An explicit `want` gets no fallback.
+export function chooseCritic(agent, usable, want = null) {
   const other = agent === 'codex' ? 'claude' : agent === 'claude' ? 'codex' : null;
-  return other && usable(other) ? other : null;
+  if (!other) return null;
+  if (want) return CRITIC_MODELS.includes(want) && want !== agent && usable(want) ? want : null;
+  return [other, 'agy'].find(usable) || null;
+}
+
+// agy also serves Claude models, so D3 holds only while agy runs a Gemini model.
+export const AGY_DEFAULT_MODEL = 'gemini-4-hydrogen-medium';
+export const isGeminiModel = (model) => /^gemini-[\w.-]+$/.test(model || '');
+export function agyModel(model, env = process.env) {
+  return [model, env.JEVCODE_AGY_MODEL].find(isGeminiModel) || AGY_DEFAULT_MODEL;
 }
 
 const clip = (text, n) => (text && text.length > n ? `${text.slice(0, n)}\n...[truncated at ${n} chars]` : text || '');
+const toRepoPath = (p) => p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
 
-// Local models (Ollama) have no file-read tools, so inline the tracked acceptance check scripts.
-export function readCheckSources(repo, checks = [], isTracked = () => false, maxTotalChars = 20_000) {
-  const files = [...new Set(checks.flatMap((c) => checkFiles(c, isTracked)))].filter((f) => !badProtectedRule(f));
-  const out = [];
+// Critics without file tools (local Ollama, agy) get the tracked check files, then the protected files,
+// inline, plus the list of those that could not be shown.
+export function readCheckSources({ repo, plan, isTracked, maxTotalChars = 20_000 }) {
+  if (!repo || !isTracked) return { checkSources: [], notInlined: [] };
+  const checks = plan.checks || [];
+  const notInlined = checks.flatMap((c) => missingFiles(c, isTracked)).map((p) => ({ path: p, why: 'not tracked' }));
+  const files = [...new Set([...checks.flatMap((c) => checkFiles(c, isTracked)), ...(plan.protected || [])].map(toRepoPath))].filter((f) => !badProtectedRule(f));
+  const checkSources = [];
   let left = maxTotalChars;
   for (const file of files) {
-    if (left <= 0) break;
     const full = path.join(repo, file);
-    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
-    const buf = fs.readFileSync(full);
-    if (buf.includes(0)) continue;
+    const why = /[*?[\]{}]/.test(file) ? 'glob' : !isTracked(file) || !fs.existsSync(full) ? 'not tracked'
+      : fs.statSync(full).isDirectory() ? 'folder' : left <= 0 ? 'over budget' : null;
+    const buf = why ? null : fs.readFileSync(full);
+    if (why || buf.includes(0)) {
+      notInlined.push({ path: file, why: why || 'binary' });
+      continue;
+    }
     const text = clip(buf.toString('utf8'), left);
-    out.push({ path: file, content: text });
+    checkSources.push({ path: file, content: text });
     left -= text.length;
   }
-  return out;
+  return { checkSources, notInlined };
 }
 
-export function buildCritiquePrompt({ task, checks = [], protectedPaths = [], reviewPoints = [], warnings = [], checkSources = [], hasTools = true }) {
+export function buildCritiquePrompt({ task, checks = [], protectedPaths = [], reviewPoints = [], warnings = [], checkSources = [], notInlined = [], hasTools = true }) {
   const out = [
     'You critique a coding task plan BEFORE an agent runs it. Find flaws that would let a broken or incomplete run pass.',
-    hasTools
-      ? '- Inspect the repository files and acceptance check scripts using your read-only tools.'
-      : '- Base your critique on the task, pre-run check results, and any inlined acceptance check files below.',
+    ...(hasTools
+      ? ['- Inspect the repository files and acceptance check scripts using your read-only tools.']
+      : ['- Base your critique on the task, pre-run check results, and any inlined acceptance check files below.',
+        '- If the content that decides an acceptance check is not shown below, report it as a blocking "checks" issue instead of assuming it is fine.']),
     '- Check four areas:',
     '  1. checks: Do the acceptance checks actually verify the requirements, and are they failing now for the right reason (missing behavior, not typo/env)?',
     '  2. scope: Are requirements ambiguous, contradictory, or missing edge cases or existing behavior to preserve?',
@@ -129,6 +151,9 @@ export function buildCritiquePrompt({ task, checks = [], protectedPaths = [], re
   if (checkSources.length) {
     out.push('', '=== ACCEPTANCE CHECK FILES ===');
     for (const s of checkSources) out.push(`--- ${s.path} ---`, s.content);
+  }
+  if (!hasTools && notInlined.length) {
+    out.push('', '=== CHECK AND PROTECTED FILES NOT SHOWN ===', ...notInlined.map((n) => `${n.path} (${n.why})`));
   }
   return out.join('\n');
 }
@@ -159,10 +184,10 @@ export async function preflightCritiqueLocal({
   const started = Date.now();
   const result = { planId: checkRecord.id, critic: 'local', model: process.env.JEVCODE_LOCAL_MODEL || null, at: new Date().toISOString(), error: null, usage: null };
   try {
-    const checkSources = repo && isTracked ? readCheckSources(repo, plan.checks || [], isTracked) : [];
     const prompt = buildCritiquePrompt({
       task: plan.task, checks: checkRecord.checks || [], protectedPaths: plan.protected || [],
-      reviewPoints: plan.reviewPoints || [], warnings: checkRecord.warnings || [], checkSources, hasTools: false,
+      reviewPoints: plan.reviewPoints || [], warnings: checkRecord.warnings || [],
+      ...readCheckSources({ repo, plan, isTracked }), hasTools: false,
     });
     fs.writeFileSync(path.join(planDir, 'critique-local-prompt.txt'), prompt);
     const got = await ask(prompt);
@@ -180,37 +205,27 @@ export async function preflightCritiqueLocal({
 }
 
 // Never throws: any critic failure is recorded and ok stays false.
-export async function critiquePlan({ critic, agent, planDir, plan, checkRecord, exes, model, hermetic, launch, localPreflight = null }) {
+export async function critiquePlan({ critic, agent, planDir, plan, checkRecord, exes, model, hermetic, launch, localPreflight = null, repo = null, isTracked = null, timeoutSec }) {
+  // Headless agy denies every file read, so it gets the check scripts inline, as the local preflight does.
+  const agy = critic === 'agy';
   const prompt = buildCritiquePrompt({
     task: plan.task, checks: checkRecord.checks || [], protectedPaths: plan.protected || [],
     reviewPoints: plan.reviewPoints || [], warnings: checkRecord.warnings || [],
+    ...(agy ? { hasTools: false, ...readCheckSources({ repo, plan, isTracked }) } : {}),
   });
   const promptFile = path.join(planDir, 'critique-prompt.txt');
   fs.writeFileSync(promptFile, prompt);
+  // agy reads stdin only as stream-json events.
+  const stdinFile = agy ? path.join(planDir, 'critique-stdin.jsonl') : promptFile;
+  if (agy) fs.writeFileSync(stdinFile, `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`);
   const started = Date.now();
   const result = {
     planId: checkRecord.id, agent, critic, model: model || null, at: new Date().toISOString(), error: null, usage: null,
     ...(localPreflight ? { localPreflight: { model: localPreflight.model, verdict: localPreflight.verdict, summary: localPreflight.summary, issues: localPreflight.issues, error: localPreflight.error, latencyMs: localPreflight.latencyMs } } : {}),
   };
   try {
-    const schemaFile = path.join(planDir, 'critique-schema.json');
-    const lastFile = path.join(planDir, 'critique-last.txt');
-    const stdoutFile = path.join(planDir, 'critique.out.txt');
-    const stateFile = path.join(planDir, 'critique.launcher.json');
-    fs.rmSync(lastFile, { force: true });
-    fs.rmSync(stdoutFile, { force: true });
-    fs.rmSync(stateFile, { force: true });
-    fs.writeFileSync(schemaFile, JSON.stringify(CRITIQUE_SCHEMA));
-    const command = reviewerCommand(critic, { exe: exes[critic], schemaFile, lastFile, model, hermetic, schema: CRITIQUE_SCHEMA });
-    const { state } = await launch(command, {
-      stdinFile: promptFile, stdoutFile,
-      stderrFile: path.join(planDir, 'critique.err.txt'),
-      stateFile,
-    });
-    checkLauncherState(state);
-    const got = parseReviewerOutput(critic, {
-      stdout: fs.existsSync(stdoutFile) ? fs.readFileSync(stdoutFile, 'utf8') : '',
-      lastMessage: fs.existsSync(lastFile) ? fs.readFileSync(lastFile, 'utf8') : '',
+    const got = await invokeReviewer(critic, {
+      prefix: path.join(planDir, 'critique'), stdinFile, schema: CRITIQUE_SCHEMA, exes, model, hermetic, timeoutSec, launch,
     });
     result.usage = got.usage;
     Object.assign(result, normalizeCritique(got.raw));
@@ -238,7 +253,8 @@ function readJson(file) {
 }
 
 export function isCloudPassCritique(critiqueRecord) {
-  return Boolean(critiqueRecord?.ok && critiqueRecord.verdict === 'pass' && CLOUD_MODELS.includes(critiqueRecord.critic));
+  return Boolean(critiqueRecord?.ok && critiqueRecord.verdict === 'pass' && CRITIC_MODELS.includes(critiqueRecord.critic)
+    && (critiqueRecord.critic !== 'agy' || isGeminiModel(critiqueRecord.model)));
 }
 
 // D2: only a plan that passed both rule check and cloud critique may be approved.
@@ -306,13 +322,13 @@ export function runTaskFields({ task, baseTask = null, planId = null, approval =
 // A run stopped on a usage limit: 'claude' when Claude may take the same task; for an approved plan
 // otherwise 'd3' (only D3 forbids Claude) or 'revert', so the tree is restored and the plan stays approved
 // for a rerun; null leaves the run for review. `claudeUsable` is a function so no lookup runs without a limit.
-// The plan revert needs a clean stop: the agent exited ('failed', not a timeout or live processes) and Git
-// state is untouched, since the revert restores only the working tree.
+// A plan run is handed to Claude or reverted only after a clean stop: the agent exited ('failed', not a
+// timeout or live processes) and Git state is untouched, since the revert restores only the working tree.
 export function quotaFallback({ limit, agent, critic = null, planRun = false, cleanStop = false, noFallback = false, agentForced = false, protectedChanged = false, claudeUsable }) {
-  if (!limit || protectedChanged) return null;
+  if (!limit || protectedChanged || (planRun && !cleanStop)) return null;
   const claudeCanTake = agent === 'codex' && !noFallback && !agentForced && claudeUsable();
   if (claudeCanTake && critic !== 'claude') return 'claude';
-  if (!planRun || !cleanStop) return null;
+  if (!planRun) return null;
   return claudeCanTake ? 'd3' : 'revert';
 }
 

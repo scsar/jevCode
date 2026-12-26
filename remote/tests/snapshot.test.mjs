@@ -32,7 +32,7 @@ function makePlans() {
     }
   };
   plan('passed', { 'critique.json': cloud() });
-  plan('revise', { 'critique.json': cloud({ verdict: 'revise' }) });
+  plan('revise', { 'critique.json': cloud({ verdict: 'revise', critic: 'agy' }) });
   plan('blocked', { 'critique-local.json': local({ blocked: true, model: 'C:/Users/LEAK_PATH/LEAK_MODEL.gguf' }) });
   plan('cloud-missing', { 'critique-local.json': local() });
   plan('no-record', {});
@@ -62,6 +62,7 @@ test('every plan state comes out of the synthetic records', () => {
     blocking: 1, warning: 1, areas: ['checks'], model: 'qwen3:8b', blocked: false });
   assert.deepEqual(byId.passed.cloud, { verdict: 'pass', error: false, latencyMs: 9000, at: T2,
     blocking: 0, warning: 1, areas: ['scope'], critic: 'claude' });
+  assert.equal(byId.revise.cloud.critic, 'agy');
   assert.equal(byId['local-error'].local.model, null);
   assert.equal(byId['cloud-error'].cloud.error, true);
 });

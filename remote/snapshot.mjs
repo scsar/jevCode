@@ -2,10 +2,10 @@
 // closed set or a validated pattern, so prompts, model text, paths and error text never leave the PC.
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { listPlanReviews } from '../a0/ui.mjs';
+import { listPlanReviews } from '../a0/records.mjs';
 
 const VERDICTS = ['pass', 'revise', 'unknown'];
-const CRITICS = ['codex', 'claude'];
+const CRITICS = ['codex', 'claude', 'agy'];
 const AREAS = ['checks', 'scope', 'points', 'protected'];
 const ID = /^[\w.-]{1,64}$/;
 // No '/' so a model given as a file path (which can carry the username) is dropped; 'hf.co/x/y' names are dropped too.
