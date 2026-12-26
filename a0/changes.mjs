@@ -152,7 +152,7 @@ export function commitCheck(run, history = loadHistory()) {
   for (const marker of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'rebase-merge', 'rebase-apply']) {
     if (fs.existsSync(path.join(gitDir, marker))) result.problems.push(`진행 중인 Git 작업이 있습니다 (${marker}).`);
   }
-  const paths = git(run.repo, ['diff', '--name-only', '--no-renames', run.startTree, run.endTree]).split('\n').filter(Boolean);
+  const paths = git(run.repo, ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', run.startTree, run.endTree]).split('\n').filter(Boolean);
   for (const file of paths) {
     const want = blobIn(run.repo, run.endTree, file);
     const start = blobIn(run.repo, run.startTree, file);
@@ -199,7 +199,7 @@ export function revertCheck(run, history = loadHistory()) {
   for (const tree of [run.startTree, run.endTree]) {
     if (tryGit(run.repo, ['cat-file', '-e', tree]) === null) return { ...result, problems: ['스냅샷이 Git에서 정리되어 확인할 수 없습니다.'] };
   }
-  const paths = git(run.repo, ['diff', '--name-only', '--no-renames', run.startTree, run.endTree]).split('\n').filter(Boolean);
+  const paths = git(run.repo, ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', run.startTree, run.endTree]).split('\n').filter(Boolean);
   for (const file of paths) {
     const want = blobIn(run.repo, run.endTree, file);
     const start = blobIn(run.repo, run.startTree, file);

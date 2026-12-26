@@ -177,16 +177,71 @@ test('literal Git status batches keep long queues aligned with detail and isolat
   for (const id of ['broken', 'invalid', 'too-long']) assert.equal(states.get(id).nextAction, 'inspect', id);
 });
 
+test('revert and commit handle a non-ASCII file name', async () => {
+  const { commitRun, revertRun } = await import('../changes.mjs');
+  const files = ['a.txt', '한글.txt'];
+  const repo = repoWith({ 'a.txt': 'old\n', '한글.txt': 'old\n' });
+  git(repo, 'config', 'core.quotepath', 'true'); // git's default, whatever the global config says
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
+  const write = (text) => { for (const f of files) fs.writeFileSync(path.join(repo, f), text); };
+  const read = () => files.map((f) => fs.readFileSync(path.join(repo, f), 'utf8'));
+  const startTree = snapshotTree(repo, tmp('run'));
+  write('new\n');
+  const run = { id: 'non-ascii', repo, task: 't', startTree, endTree: snapshotTree(repo, tmp('run')) };
+  const history = (decision) => ({ runs: [run], commits: new Map(), reverts: new Map(), reviews: new Map([[run.id, { decision }]]) });
+
+  const reverted = revertRun(run, history('rejected'));
+  assert.equal(reverted.ok, true);
+  assert.deepEqual(read(), ['old\n', 'old\n']);
+  assert.deepEqual(reverted.revert.restored, files);
+
+  write('new\n');
+  const committed = commitRun(run, 'feat: both', { history: history('accepted') });
+  assert.deepEqual(committed.check?.problems ?? [], []);
+  assert.deepEqual(files.map((f) => show(repo, 'HEAD', f)), ['new', 'new']);
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+});
+
 test('automatic stop and retry flags alone do not prove recovery', async () => {
   const { runState } = await import('../state.mjs');
   const id = 'attempt';
   for (const field of ['autoRetry', 'autoFallback', 'quotaStop']) {
-    const run = { id, delta: [], [field]: field === 'autoFallback' ? 'claude' : true };
-    const history = { reviews: new Map([[id, { decision: 'rejected' }]]), commits: new Map(), reverts: new Map() };
-    assert.equal(runState(run, history).nextAction, 'inspect');
+    const run = { id, delta: [{ path: 'a.txt' }], [field]: field === 'autoFallback' ? 'claude' : true };
+    const history = { reviews: new Map(), commits: new Map(), reverts: new Map() };
+    const next = (dirty) => runState(run, history, dirty && new Map([['a.txt', dirty === 'dirty']])).nextAction;
+    assert.equal(next('clean'), 'inspect', field);
+    for (const [decision, action] of [['rejected', 'revert'], ['accepted', 'commit']]) {
+      history.reviews.set(id, { decision });
+      assert.deepEqual([next('clean'), next('dirty'), next(null)], ['none', action, 'inspect'], field + ' ' + decision);
+    }
+    history.reviews.set(id, { decision: 'unrecognised' });
+    assert.equal(next('clean'), 'inspect', field);
+    history.reviews.set(id, { decision: 'rejected' });
     history.reverts.set(id, { runId: id, source: 'auto' });
-    assert.equal(runState(run, history).nextAction, 'none');
+    assert.equal(next('dirty'), 'none', field);
   }
+});
+
+test('relabelling a committed or reverted run does not block later runs', async () => {
+  const { runState } = await import('../state.mjs');
+  const id = 'finished';
+  const state = (decision, { commit, revert }) => {
+    const { workspaceStatus, nextAction } = runState({ id, delta: [{ path: 'a.txt' }] }, {
+      reviews: new Map(decision ? [[id, { decision }]] : []),
+      commits: new Map(commit ? [[id, commit]] : []), reverts: new Map(revert ? [[id, revert]] : []),
+    }, new Map([['a.txt', true]]));
+    return workspaceStatus + '/' + nextAction;
+  };
+  const commit = { runId: id, sha: 'abc' };
+  const revert = { runId: id };
+  for (const decision of ['accepted', 'rejected', null]) {
+    assert.equal(state(decision, { commit }), 'committed/none', String(decision));
+    assert.equal(state(decision, { revert }), 'reverted/none', String(decision));
+    assert.equal(state(decision, { commit, revert }), 'unknown/inspect', String(decision));
+    assert.equal(state(decision, { commit: { runId: id } }), 'unknown/inspect', String(decision));
+  }
+  for (const record of [{ commit }, { revert }]) assert.equal(state('unrecognised', record), 'unknown/inspect');
 });
 
 test('a torn JSONL record never disappears from a run decision', async () => {
@@ -1387,6 +1442,63 @@ test('recovery shows only matching trailers after start and never reconstructs a
   assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'preserve me\n');
 });
 
+test('recovery ignores a process that started after the record naming its PID', async (t) => {
+  const { spawn, spawnSync } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const { repoKey } = await import('../lock.mjs');
+  const { writeJsonAtomic } = await import('../records.mjs');
+  const { ctlHome, repo } = await approvedPlanFixture(t, { critic: 'codex' });
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => child.kill());
+  await once(child, 'spawn');
+  const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  const base = path.join(ctlHome, 'a0');
+  const runId = '20261226-130000-abcd';
+  const dir = path.join(base, 'runs', runId);
+  fs.mkdirSync(dir, { recursive: true });
+  const marker = path.join(base, 'recovery', repoKey(repo) + '.json');
+  const past = '2020-01-01T00:00:00.000Z';
+  const attempt = (pid, startedAt) => writeJsonAtomic(marker, { status: 'running', runId, planId: null, pid, startedAt, repo,
+    startHead: git(repo, 'rev-parse', 'HEAD'), startTree: git(repo, 'rev-parse', 'HEAD^{tree}') });
+  const launcher = (name, mtime) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, JSON.stringify({ mainPid: child.pid, final: false }));
+    if (mtime) fs.utimesSync(file, new Date(mtime), new Date(mtime));
+  };
+  const confirm = (env = {}) => spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'recover', runId, '--confirm'],
+    { cwd: repo, env: { ...process.env, JEVCODE_HOME: ctlHome, ...env }, encoding: 'utf8', timeout: 60000 });
+  const blocks = (why, env) => {
+    const r = confirm(env);
+    assert.equal(r.status, 1, why + '\n' + r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp('PID: ' + child.pid + '\\b'), why);
+    assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).status, 'running', why);
+  };
+  const clears = (why, env) => {
+    const r = confirm(env);
+    assert.equal(r.status, 0, why + '\n' + r.stdout + r.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).status, 'recovered', why);
+  };
+
+  attempt(exited.pid, past);
+  launcher('launcher.json');
+  blocks('started before the launcher file was written');
+  launcher('launcher.json', past);
+  launcher('verify-0.launcher.json');
+  blocks('one of two launcher files is newer than the process');
+  fs.rmSync(path.join(dir, 'verify-0.launcher.json'));
+  blocks('start time lookup fails without PowerShell', { SYSTEMROOT: ctlHome, SystemRoot: ctlHome });
+  // An agent can leave a powershell.exe in the worktree; it must not be the one that answers.
+  fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'where.exe'), path.join(repo, 'powershell.exe'));
+  clears('launcher PID reused later, with a planted powershell.exe', { NoDefaultCurrentDirectoryInExePath: undefined });
+
+  attempt(child.pid, new Date().toISOString());
+  blocks('CLI PID started before the attempt');
+  attempt(child.pid, '5');
+  blocks('invalid startedAt');
+  attempt(child.pid, past);
+  clears('CLI PID reused later');
+});
+
 test('e2e: an approved plan stopped by a usage limit is reverted and stays approved', async (t) => {
   const fake = await fakeAgentEnv(t);
   if (!fake) return;
@@ -1435,6 +1547,24 @@ test('e2e: plan run refuses the critic model when it is picked automatically (D3
   assert.match(r.stderr, /D3: 이 계획은 claude가 비판했으므로 claude로 실행하지 않습니다 \(Codex CLI 없음\)/);
   assert.equal(fs.existsSync(path.join(ctlHome, 'a0', 'runs')), false);
   assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'v1\n');
+});
+
+test('e2e: plan run --agent claude without claude.exe stops before the recovery marker', async (t) => {
+  const fake = await fakeAgentEnv(t);
+  if (!fake) return;
+  const { spawnSync } = await import('node:child_process');
+  const { listPlans } = await import('../plan.mjs');
+  const { ctlHome, repo, id, planDir } = await approvedPlanFixture(t, { critic: 'codex' });
+  fs.rmSync(path.join(fake.env.PATH.split(path.delimiter)[0], 'claude.exe'));
+  const real = spawnSync('where.exe', ['claude'], { env: fake.env, encoding: 'utf8' });
+  if (real.status === 0 && real.stdout.trim()) { t.skip(`real claude on the test PATH: ${real.stdout.trim()}`); return; }
+  const r = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'jevcode.mjs'), 'plan', 'run', id, '--agent', 'claude'],
+    { cwd: repo, env: { ...fake.env, JEVCODE_HOME: ctlHome }, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /claude\.exe not found on PATH/);
+  assert.equal(fs.existsSync(path.join(ctlHome, 'a0', 'recovery')), false);
+  assert.equal(fs.existsSync(path.join(planDir, 'run.json')), false);
+  assert.equal(listPlans(path.join(ctlHome, 'a0', 'plans'), repo)[0].status, 'approved');
 });
 
 test('a rejected run whose protected file a check changed blocks the next run until it is fixed', async (t) => {

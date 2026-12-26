@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -67,9 +68,29 @@ export function readAttempt(file, repo) {
   return value;
 }
 
+// Start time (epoch ms) per PID. A PID missing from the result has an unknown start time.
+function processStartTimes(pids) {
+  const script = `$ids = ${pids.join(',')}; Get-CimInstance Win32_Process | Where-Object { $ids -contains $_.ProcessId } | `
+    + 'ForEach-Object { "$($_.ProcessId) $(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())" }';
+  try {
+    // Absolute path: a bare name is looked up in the worktree first, where an agent may have put one.
+    const exe = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const out = execFileSync(exe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8', timeout: 20000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      // A PSModulePath inherited from PowerShell 7 can keep 5.1 from loading its own CIM module.
+      env: { ...process.env, PSModulePath: undefined },
+    });
+    return new Map([...out.matchAll(/^(\d+) (\d+)\r?$/gm)].map((m) => [Number(m[1]), Number(m[2])]));
+  } catch {
+    return new Map();
+  }
+}
+
 // The JobLauncher keeps updating these files even when the parent CLI is gone.
 export function attemptProcesses(attempt, dir) {
-  const pids = new Set([attempt.pid]);
+  // Latest time each PID was recorded. A process that started after it only reuses the number.
+  // Date.parse accepts loose text such as "5", so only the ISO form we write counts; NaN means live.
+  const pids = new Map([[attempt.pid, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(attempt.startedAt) ? Date.parse(attempt.startedAt) : NaN]]);
   const files = fs.readdirSync(dir).filter((name) => name === 'launcher.json' || name.endsWith('.launcher.json'));
   const unknown = [];
   if (!files.includes('launcher.json')) unknown.push('launcher.json');
@@ -78,16 +99,19 @@ export function attemptProcesses(attempt, dir) {
     if (!state || state.unreadable) { unknown.push(file); continue; }
     if (state.final === true && state.activeProcesses === 0) continue;
     unknown.push(file);
+    // Read after the content, so a concurrent rewrite can only make this later.
+    const seenAt = fs.statSync(path.join(dir, file), { throwIfNoEntry: false })?.mtimeMs ?? NaN;
     for (const pid of [state.launcherPid, state.mainPid, ...(Array.isArray(state.seenPids) ? state.seenPids : [])]) {
-      if (Number.isSafeInteger(pid) && pid > 0) pids.add(pid);
+      if (Number.isSafeInteger(pid) && pid > 0) pids.set(pid, Math.max(pids.get(pid) ?? seenAt, seenAt));
     }
   }
-  const live = [];
-  for (const pid of pids) {
-    try { process.kill(pid, 0); live.push(pid); }
-    catch (e) { if (e.code !== 'ESRCH') live.push(pid); }
+  const running = [];
+  for (const pid of pids.keys()) {
+    try { process.kill(pid, 0); running.push(pid); }
+    catch (e) { if (e.code !== 'ESRCH') running.push(pid); }
   }
-  return { live, unknown };
+  const started = running.length ? processStartTimes(running) : new Map();
+  return { live: running.filter((pid) => !(started.get(pid) > pids.get(pid))), unknown };
 }
 
 function readPlanProgress(dir) {

@@ -622,6 +622,7 @@ function chooseAgent(opts, codex) {
   if (opts.agent) {
     if (!['codex', 'claude'].includes(opts.agent)) die('--agent takes codex or claude');
     if (opts.agent === 'codex' && !codex) die('codex.exe not found on PATH');
+    if (opts.agent === 'claude' && !claudeExe()) die('claude.exe not found on PATH');
     return { agent: opts.agent, why: '--agent' };
   }
   if (!codex) {

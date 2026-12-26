@@ -59,12 +59,11 @@ export function runState(run, history, dirty) {
     }
     if (protectedFiles.some(unknown)) return inspect('보호 파일의 Git 상태를 확인할 수 없습니다.');
   }
-  if ((run.autoRetry || run.autoFallback || run.quotaStop) && !revert) {
+  if ((run.autoRetry || run.autoFallback || run.quotaStop) && !revert && reviewStatus === 'pending') {
     return inspect('자동 복구 기록이 없습니다. 실행 기록과 작업 폴더를 확인하세요.');
   }
-  if ((review && reviewStatus === 'pending') || (commit && revert)
-    || (commit && reviewStatus !== 'accepted') || (revert && reviewStatus !== 'rejected')) {
-    return inspect('리뷰와 커밋·되돌리기 기록이 일치하지 않습니다. Git 이력과 기록을 대조하세요.');
+  if ((review && reviewStatus === 'pending') || (commit && revert)) {
+    return inspect('리뷰 판정을 알 수 없거나 커밋과 되돌리기 기록이 함께 있습니다. Git 이력과 기록을 대조하세요.');
   }
   if (commit) {
     if (typeof commit.sha !== 'string' || !commit.sha.trim()) return inspect('커밋 기록에 SHA가 없습니다.');
